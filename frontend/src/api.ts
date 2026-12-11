@@ -129,10 +129,16 @@ export interface Anchor {
   visible_png: string; // where ink may appear
 }
 
-export function createAnchor(id: string, maskPngB64: string, quad?: [number, number][]): Promise<Anchor> {
+export function createAnchor(
+  id: string,
+  maskPngB64: string,
+  quad?: [number, number][],
+  seed?: [number, number],
+): Promise<Anchor> {
   return fetch(`/api/images/${id}/anchors`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mask_png: maskPngB64, quad: quad ?? null }),
+    // seed: a point on the wanted face, so the server keeps that face only.
+    body: JSON.stringify({ mask_png: maskPngB64, quad: quad ?? null, seed: seed ?? null }),
   }).then((r) => json<Anchor>(r));
 }

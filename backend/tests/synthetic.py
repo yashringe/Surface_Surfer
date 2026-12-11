@@ -54,3 +54,54 @@ def building_scene(width: int = 960, height: int = 640) -> dict[str, np.ndarray]
 
     wall_visible = (wall_mask > 0) & (pipe == 0)
     return {"image": img, "wall": wall_visible, "pipe": pipe > 0, "homography": Hm}
+
+
+def corner_scene(width: int = 960, height: int = 640) -> dict:
+    """A building corner seen from outside: front face (A) and side face (B), a tree in front
+    of face A and a recessed window in face A. Returns metric geometry like a depth model would,
+    plus ground-truth masks. Camera: OpenCV convention, metres."""
+    f = 0.8 * width
+    K = np.array([[f, 0, width / 2], [0, f, height / 2], [0, 0, 1.0]])
+    # Corner edge at x=0.5 m, 10 m away; face A turns 35 degrees away to the left, B 55 to the right.
+    corner = np.array([0.5, 0.0, 10.0])
+    def plane(yaw_deg):
+        a = np.radians(yaw_deg)
+        n = np.array([np.sin(a), 0.0, -np.cos(a)])  # facing the camera
+        return n, float(n @ corner)
+    nA, cA = plane(-35.0)
+    nB, cB = plane(55.0)
+    u, v = np.meshgrid(np.arange(width) + 0.5, np.arange(height) + 0.5)
+    rays = np.stack([(u - K[0, 2]) / f, (v - K[1, 2]) / f, np.ones_like(u)], -1)
+    tA = cA / (rays @ nA)
+    tB = cB / (rays @ nB)
+    t = np.maximum(tA, tB)  # entry point into the convex corner
+    onA = tA >= tB
+    P = rays * t[..., None]
+    building = (P[..., 1] > -3.0) & (P[..., 1] < 2.0) & (t > 0) & (t < 40)
+    normals = np.where(onA[..., None], nA, nB).astype(np.float32)
+    depth = t.copy()
+    # Window: a 2 m x 1.5 m opening on face A, recessed 0.4 m.
+    ux = np.cross(nA, [0, 1.0, 0]); ux /= np.linalg.norm(ux)
+    rel = P - corner
+    s_along = rel @ ux
+    win = building & onA & (s_along < -2.0) & (s_along > -4.0) & (P[..., 1] > -1.0) & (P[..., 1] < 0.5)
+    depth = np.where(win, depth + 0.4 / np.maximum(rays @ -nA, 1e-3), depth)
+    # Tree: a 0.6 m wide trunk-and-crown slab 3 m in front of the wall.
+    tree = building & (u > 250) & (u < 300)
+    depth = np.where(tree, depth - 3.0, depth)
+    normals = np.where(tree[..., None], np.array([0, 0, -1.0]), normals).astype(np.float32)
+    depth = np.where(building, depth, 50.0).astype(np.float32)
+    points = (rays * depth[..., None]).astype(np.float32)
+
+    img = np.zeros((height, width, 3), np.uint8)
+    img[:] = (170, 200, 235)
+    img[building & onA] = (150, 70, 55)
+    img[building & ~onA] = (120, 55, 45)
+    img[win] = (60, 70, 80)
+    img[tree] = (60, 110, 50)
+    rng = np.random.default_rng(1)
+    img = np.clip(img + rng.normal(0, 6, img.shape), 0, 255).astype(np.uint8)
+    faceA = building & onA & ~win & ~tree
+    return {"image": img, "K": K, "depth": depth, "normals": normals, "points": points,
+            "valid": building, "building": building, "faceA": faceA, "faceB": building & ~onA & ~tree,
+            "tree": tree, "window": win, "nA": nA, "cA": cA}

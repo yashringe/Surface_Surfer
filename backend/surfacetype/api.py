@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import io
+import cv2
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,9 +28,12 @@ from .models.base import Prompt, SegmentResult
 from .models.registry import ModelRegistry
 from .anchor import (
     fit_quad,
+    interior_point,
+    metric_anchor,
     order_quad,
     planar_anchor_from_quad,
     plane_from_points,
+    planar_region,
     quad_fit_score,
     visible_with_corrected_corners,
 )
@@ -60,6 +64,9 @@ class AnchorRequest(BaseModel):
     mask_png: str = Field(..., description="base64 PNG, white = selected surface, full image size")
     quad: list[tuple[float, float]] | None = Field(
         None, min_length=4, max_length=4, description="user-corrected corners TL, TR, BR, BL; overrides the fit"
+    )
+    seed: tuple[float, float] | None = Field(
+        None, description="a point on the wanted face (the first click); picks one face when the selection spans several"
     )
 
 
@@ -147,6 +154,53 @@ def _trim_to_plane(store: ImageStore, image_id: str, mask: np.ndarray, seeds: li
     K[:2] *= a["analysis_size"]["scale"]
     trim = restrict_to_plane(mask, seeds, depth, normals, valid, K)
     return trim.mask if trim is not None else None
+
+
+def _measured_face(store: ImageStore, image_id: str, mask: np.ndarray,
+                   seed: tuple[float, float] | None):
+    """One planar face of the selection, measured from the depth model: the face under `seed`,
+    without other faces, things in front (trees, poles) or recesses (windows, doors).
+    Returns (anchor, full-resolution visible mask) or None when there is no usable depth."""
+    a = store.load_analysis(image_id)
+    if not a or not a["geometry"]["metric"]:
+        return None
+    try:
+        depth = store.load_array(image_id, "depth")
+        normals = store.load_array(image_id, "normals")
+        valid = store.load_array(image_id, "valid").astype(bool)
+    except (NotFound, StoreError, OSError):
+        return None
+    s = a["analysis_size"]["scale"]
+    K = np.array(a["camera"]["intrinsics"], dtype=np.float64)
+    K[:2] *= s
+    h, w = depth.shape
+    H_full, W_full = mask.shape
+    small = cv2.resize(mask.astype(np.float32), (w, h), interpolation=cv2.INTER_AREA) > 0.5
+    if seed is None:
+        sx, sy = interior_point(mask)
+    else:
+        sx, sy = seed
+    found = planar_region(unproject(depth, K), normals, valid, small, (int(sx * w / W_full), int(sy * h / H_full)))
+    if found is None:
+        return None
+    region, n, c = found
+    if region.sum() < 0.02 * small.sum() or region.sum() < 100:
+        return None
+    up = cv2.resize(region.astype(np.float32), (W_full, H_full), interpolation=cv2.INTER_LINEAR) > 0.5
+    visible = up & mask
+    if visible.sum() < 100:
+        return None
+    try:
+        anchor = metric_anchor(region, n, c, K, visible)
+    except (np.linalg.LinAlgError, ValueError):
+        return None
+    if not np.all(np.isfinite(anchor.H)) or min(anchor.size) <= 0:
+        return None
+    dropped = 1 - visible.sum() / mask.sum()
+    if dropped > 0.05:
+        anchor.notes.append(f"kept the clicked face only: {dropped:.0%} of the selection is another face, "
+                            "in front of the wall or set back from it")
+    return anchor, visible
 
 
 def create_app(settings: Settings = default_settings) -> FastAPI:
@@ -252,6 +306,22 @@ def create_app(settings: Settings = default_settings) -> FastAPI:
             quad = order_quad(np.array(req.quad, dtype=np.float64))
             visible = visible_with_corrected_corners(mask, quad, rgb)
         else:
+            measured = _measured_face(store, image_id, mask, req.seed)
+            if measured is not None:
+                anchor, region = measured
+                app_ = surface_appearance(rgb, region)
+                return AnchorOut(
+                    kind="plane",
+                    quad=[tuple(map(float, p)) for p in anchor.quad],
+                    size=anchor.size,
+                    homography=[float(v) for v in anchor.H.ravel()],
+                    normal=tuple(float(v) for v in anchor.normal),
+                    fit_score=round(quad_fit_score(region, anchor.quad), 3),
+                    depth_check={"angle_deg": 0.0, "inlier_ratio": 1.0, "normal": [float(v) for v in anchor.normal]},
+                    appearance={"surface_albedo": app_.surface_albedo, "illuminant": [float(c) for c in app_.illuminant]},
+                    notes=anchor.notes,
+                    visible_png=_png_b64(region),
+                )
             quad = fit_quad(mask)
             visible = mask
         anchor = planar_anchor_from_quad(quad, (img.width, img.height), visible, _camera(store, image_id))

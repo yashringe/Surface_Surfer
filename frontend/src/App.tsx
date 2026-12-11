@@ -43,7 +43,8 @@ export function App() {
     setBusy(true);
     setError(null);
     try {
-      const a = await createAnchor(image.id, mask.mask_png);
+      const first = clicks.find((c) => c.label === 1);
+      const a = await createAnchor(image.id, mask.mask_png, undefined, first ? [first.x, first.y] : undefined);
       const [p, m] = await Promise.all([loadImage(api.imageUrl(image.id)), loadImage(`data:image/png;base64,${a.visible_png}`)]);
       setPhotoEl(p);
       setMaskEl(m);

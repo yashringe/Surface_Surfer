@@ -198,3 +198,121 @@ def planar_anchor_from_quad(quad: np.ndarray, image_size: tuple[int, int], mask:
     if n @ X.mean(0) > 0:
         n = -n  # face the camera
     return PlanarAnchor(quad, size, H, n, K, mask, notes)
+
+
+# ---------------------------------------------------------------------------
+# Depth-based anchors: pick the one planar face under the click, in metres.
+# ---------------------------------------------------------------------------
+
+def interior_point(mask: np.ndarray) -> tuple[int, int]:
+    """The mask pixel farthest from its edge: a safe default seed."""
+    d = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)
+    y, x = np.unravel_index(int(np.argmax(d)), d.shape)
+    return int(x), int(y)
+
+
+def planar_region(points: np.ndarray, normals: np.ndarray, valid: np.ndarray, mask: np.ndarray,
+                  seed: tuple[int, int], max_angle_deg: float = 30.0, rel_tol: float = 0.025,
+                  radius_frac: float = 0.06) -> tuple[np.ndarray, np.ndarray, float] | None:
+    """The planar face of the selection that contains `seed` (all arrays at one resolution).
+
+    A selection often spans several faces (the front and side of a building) or includes
+    things in front of the surface (a tree) and recessed behind it (window glass). Fit a plane
+    to the selected pixels around the seed, then keep the selected pixels that lie on that
+    plane (distance within `rel_tol` of their depth) and face the same way, connected to the
+    seed. Returns (region, unit normal facing the camera, offset c with n . X = c)."""
+    h, w = mask.shape
+    sx, sy = int(np.clip(seed[0], 0, w - 1)), int(np.clip(seed[1], 0, h - 1))
+    usable = mask & valid
+    if usable.sum() < 50:
+        return None
+    window = None
+    for frac in (radius_frac, 2 * radius_frac, 4 * radius_frac):
+        r = max(4, int(frac * max(h, w)))
+        win = np.zeros_like(usable)
+        win[max(0, sy - r):sy + r, max(0, sx - r):sx + r] = True
+        if (win & usable).sum() >= 200:
+            window = win & usable
+            break
+    if window is None:
+        window = usable
+    fit = plane_from_points(points, window, valid)
+    if fit is None:
+        return None
+    n, _ = fit
+
+    def grow(n: np.ndarray, c: float) -> np.ndarray:
+        dist = np.abs(points @ n - c)
+        tol = rel_tol * np.maximum(points[..., 2], 1e-3)
+        facing = (normals @ n) > np.cos(np.radians(max_angle_deg))
+        cand = (usable & (dist < tol) & facing).astype(np.uint8)
+        cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        k, cc, stats, _ = cv2.connectedComponentsWithStats(cand)
+        if k <= 1:
+            return cand.astype(bool)
+        label = cc[sy, sx]
+        if label == 0:  # seed itself was rejected (a mortar line, a speck): nearest region
+            ys, xs = np.nonzero(cc)
+            i = int(np.argmin((xs - sx) ** 2 + (ys - sy) ** 2))
+            label = cc[ys[i], xs[i]]
+        # Also keep other large pieces of the same plane: an occluder in front (a tree, a
+        # downpipe) often cuts the wall into several visible parts.
+        areas = stats[:, cv2.CC_STAT_AREA]
+        keep = [i for i in range(1, k) if i == label or areas[i] >= 0.1 * areas[label]]
+        return np.isin(cc, keep)
+
+    c = float(np.median(points[window] @ n))
+    region = grow(n, c)
+    # Refine the plane on the whole face by least squares, then regrow once.
+    P = points[region]
+    if len(P) >= 50:
+        centroid = P.mean(0)
+        _, _, vt = np.linalg.svd(P - centroid, full_matrices=False)
+        n2 = vt[-1] / np.linalg.norm(vt[-1])
+        if n2 @ centroid > 0:
+            n2 = -n2
+        n, c = n2, float(n2 @ centroid)
+        region = grow(n, c)
+    return region, n, c
+
+
+def metric_anchor(region: np.ndarray, n: np.ndarray, c: float, K: np.ndarray, visible_full: np.ndarray,
+                  notes: list[str] | None = None) -> PlanarAnchor:
+    """Anchor from a plane n . X = c (camera coordinates, metres). `region` and `K` are at the
+    same resolution as each other; `visible_full` is the full-resolution visibility mask.
+
+    Surface axes: u runs horizontally along the surface and v runs down it (gravity taken as
+    the camera's down direction), so text is upright, and both are in metres."""
+    H_full, W_full = visible_full.shape
+    sx_scale = W_full / region.shape[1]
+    sy_scale = H_full / region.shape[0]
+    K_full = np.diag([sx_scale, sy_scale, 1.0]) @ K
+    down = np.array([0.0, 1.0, 0.0])
+    if abs(down @ n) > 0.9:  # a floor or flat roof: fall back to the image's horizontal
+        right = np.array([1.0, 0.0, 0.0])
+        U = right - (right @ n) * n
+    else:
+        U = np.cross(n, down)
+    U /= np.linalg.norm(U)
+    V = np.cross(U, n)
+    V /= np.linalg.norm(V)
+    if V @ down < 0:
+        V = -V
+
+    ys, xs = np.nonzero(region)
+    rays = np.linalg.inv(K) @ np.vstack([xs + 0.5, ys + 0.5, np.ones_like(xs, dtype=float)])
+    X = rays * (c / (n @ rays))
+    O_plane = n * c
+    u = U @ (X - O_plane[:, None])
+    v = V @ (X - O_plane[:, None])
+    u0, u1 = np.percentile(u, [0.5, 99.5])
+    v0, v1 = np.percentile(v, [0.5, 99.5])
+    O = O_plane + u0 * U + v0 * V
+    size = (float(u1 - u0), float(v1 - v0))
+    H = K_full @ np.column_stack([U, V, O])
+    H /= H[2, 2]
+    rect = np.array([[0, 0], [size[0], 0], [size[0], size[1]], [0, size[1]]], np.float64)
+    quad = cv2.perspectiveTransform(rect.reshape(-1, 1, 2), H).reshape(-1, 2)
+    out_notes = list(notes or [])
+    out_notes.append(f"surface measured from depth: {size[0]:.1f} m wide, {size[1]:.1f} m tall")
+    return PlanarAnchor(quad, size, H, n, K_full, visible_full, out_notes)

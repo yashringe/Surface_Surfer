@@ -78,3 +78,77 @@ def test_corrected_corners_extend_surface_but_keep_occluders():
         assert not vis[40, 500]  # nothing outside the corrected outline
     assert vis[330, 320]  # with the photo, the missed middle patch is restored too
     assert (vis & s["pipe"]).sum() < 0.05 * s["pipe"].sum()
+
+
+def test_planar_region_picks_clicked_face_only():
+    from surfacetype.anchor import planar_region
+    from synthetic import corner_scene
+
+    s = corner_scene()
+    # The selection covers the whole building, as a "largest mask" from SAM would.
+    out = planar_region(s["points"], s["normals"], s["valid"], s["building"], seed=(150, 320))
+    assert out is not None
+    region, n, c = out
+    assert np.degrees(np.arccos(min(1.0, abs(float(n @ s["nA"]))))) < 2
+    iou = (region & s["faceA"]).sum() / (region | s["faceA"]).sum()
+    assert iou > 0.95, iou
+    assert (region & s["faceB"]).sum() == 0
+    assert (region & s["tree"]).sum() == 0  # in front of the wall: an occluder
+    assert (region & s["window"]).sum() < 0.05 * s["window"].sum()  # recessed glass
+
+
+def test_metric_anchor_maps_wall_points_in_metres():
+    from surfacetype.anchor import metric_anchor, planar_region
+    from synthetic import corner_scene
+
+    s = corner_scene()
+    region, n, c = planar_region(s["points"], s["normals"], s["valid"], s["building"], seed=(150, 320))
+    a = metric_anchor(region, n, c, s["K"], region)
+    # Two points 1 m apart along the wall must be 1 surface unit apart.
+    X = s["points"][300, 100].astype(float)
+    ux = np.cross(s["nA"], [0, 1.0, 0]); ux /= np.linalg.norm(ux)
+    Y = X + ux  # 1 m further along the wall, horizontally
+    y_img = s["K"] @ Y
+    y_img = y_img[:2] / y_img[2]
+    uv = a.to_surface(np.array([[100.5, 300.5], y_img]))
+    assert abs(np.linalg.norm(uv[1] - uv[0]) - 1.0) < 0.03
+    assert abs(uv[1][1] - uv[0][1]) < 0.03  # horizontal on the wall stays horizontal in (u, v)
+    assert 1.0 < a.size[1] < 6.0 and a.size[0] > 3.0
+
+
+def test_anchor_endpoint_keeps_clicked_face_with_depth(tmp_path):
+    """With depth from the analysis, a selection spanning a building corner gives an anchor
+    for the clicked face only, in metres, with the tree and window left out."""
+    from synthetic import corner_scene
+    from surfacetype.store import ImageStore
+
+    s = corner_scene()
+    c = TestClient(create_app(Settings(data_dir=tmp_path, segmenter="classic", geometry="classic")))
+    buf = io.BytesIO()
+    Image.fromarray(s["image"]).save(buf, format="PNG")
+    iid = c.post("/api/images", files={"file": ("c.png", buf.getvalue(), "image/png")}).json()["id"]
+    # Stand in for a depth-model analysis at full resolution.
+    store = ImageStore(tmp_path)
+    store.save_array(iid, "depth", s["points"][..., 2].astype(np.float32))
+    store.save_array(iid, "normals", s["normals"].astype(np.float32))
+    store.save_array(iid, "valid", s["valid"])
+    h, w = s["valid"].shape
+    store.save_analysis(iid, {
+        "camera": {"intrinsics": s["K"].tolist()},
+        "geometry": {"metric": True},
+        "analysis_size": {"width": w, "height": h, "scale": 1.0},
+    })
+    m = io.BytesIO()
+    Image.fromarray(s["building"].astype(np.uint8) * 255).save(m, format="PNG")
+    r = c.post(f"/api/images/{iid}/anchors",
+               json={"mask_png": base64.b64encode(m.getvalue()).decode(), "seed": [150, 320]})
+    assert r.status_code == 200, r.text
+    a = r.json()
+    vis = np.asarray(Image.open(io.BytesIO(base64.b64decode(a["visible_png"])))) > 127
+    assert (vis & s["faceB"]).sum() < 0.02 * s["faceB"].sum()
+    assert (vis & s["tree"]).sum() < 0.05 * s["tree"].sum()
+    assert (vis & s["window"]).sum() < 0.1 * s["window"].sum()
+    assert (vis & s["faceA"] & ~s["tree"] & ~s["window"]).sum() > 0.85 * (s["faceA"] & ~s["tree"] & ~s["window"]).sum()
+    n = np.array(a["normal"])
+    assert np.degrees(np.arccos(min(1.0, abs(n @ s["nA"])))) < 5
+    assert any("measured from depth" in t for t in a["notes"])
