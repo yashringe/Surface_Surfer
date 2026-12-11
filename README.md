@@ -33,22 +33,27 @@ The header of the app shows which backend is active (hover it for the reason).
 Needs Python 3.11+ and Node 20+.
 
 ```powershell
-# 1. Backend
+# 1. Backend (first time only: create the environment and install)
 cd backend
 python -m venv ..\.venv
-..\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-uvicorn surfacetype.api:app --port 8000 --reload
+..\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+# start it
+..\.venv\Scripts\python.exe -m uvicorn surfacetype.api:app --port 8000 --reload
 
 # 2. Frontend (second terminal)
 cd frontend
-npm install
-npm run dev
+npm.cmd install
+npm.cmd run dev
 ```
+
+These call the environment's programs directly, so they work even where PowerShell blocks
+scripts (the default on Windows, which stops `Activate.ps1` and the `npm` shim). If you
+prefer activating, run `Set-ExecutionPolicy -Scope Process Bypass` first; it lasts only for
+that window.
 
 Open http://localhost:5173.
 
-On macOS or Linux use `source ../.venv/bin/activate` instead of the `Activate.ps1` line.
+On macOS or Linux use `../.venv/bin/python` in place of `..\.venv\Scripts\python.exe`, and `npm` in place of `npm.cmd`.
 
 ## Turn on the learned models
 
@@ -57,11 +62,10 @@ Hugging Face on first use):
 
 ```powershell
 cd backend
-..\.venv\Scripts\Activate.ps1
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-pip install -e ".[models]"
-pip install --no-deps "moge @ git+https://github.com/microsoft/MoGe.git"
-pip install "utils3d_moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
+..\.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+..\.venv\Scripts\python.exe -m pip install -e ".[models]"
+..\.venv\Scripts\python.exe -m pip install --no-deps "moge @ git+https://github.com/microsoft/MoGe.git"
+..\.venv\Scripts\python.exe -m pip install "utils3d_moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
 ```
 
 (MoGe is installed without its own dependency list because that list includes GPU-only
