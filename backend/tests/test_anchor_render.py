@@ -188,3 +188,38 @@ def test_lines_correct_a_wrong_depth_angle():
     # Scale still roughly metric: 4.5 m along the wall.
     assert 3.6 < abs(uv[-1, 0] - uv[0, 0]) < 5.4
     assert any("lines on the surface" in t for t in good.notes)
+
+
+def test_outline_edges_correct_angle_on_a_plain_wall():
+    """No visible courses (a rendered or shaded wall): the roof and ground edges fix the angle."""
+    from surfacetype.anchor import metric_anchor, planar_region, refine_with_lines
+    from synthetic import corner_scene
+
+    s = corner_scene()
+    img = s["image"].copy()
+    img[s["building"] & ~s["window"] & ~s["tree"]] = (140, 70, 60)  # plain render, no joints
+    region, n, c = planar_region(s["points"], s["normals"], s["valid"], s["building"], seed=(150, 320))
+    a = np.radians(12)
+    R = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    n_bad = R @ n
+    bad = metric_anchor(region, n_bad, float(np.median(s["points"][region] @ n_bad)), s["K"], region)
+    good = refine_with_lines(bad, img, region)
+    assert good is not None
+    ux = np.cross(s["nA"], [0, 1.0, 0]); ux /= np.linalg.norm(ux)
+    Y = np.array([0.5, -0.5, 10.0]) + np.linspace(-1.5, -6.0, 10)[:, None] * ux
+    p = (s["K"] @ Y.T).T
+    uv = good.to_surface(p[:, :2] / p[:, 2:])
+    assert np.ptp(uv[:, 1]) < 0.05, np.ptp(uv[:, 1])
+
+
+def test_vanishing_point_from_outline_edges():
+    from surfacetype.anchor import _vp_from_outline, planar_region
+    from synthetic import corner_scene
+
+    s = corner_scene()
+    region, *_ = planar_region(s["points"], s["normals"], s["valid"], s["building"], seed=(150, 320))
+    ux = np.cross(s["nA"], [0, 1.0, 0])
+    true = s["K"] @ ux
+    vp = _vp_from_outline(region)
+    assert vp is not None
+    assert np.linalg.norm(vp[:2] / vp[2] - true[:2] / true[2]) < 0.01 * np.linalg.norm(true[:2] / true[2])

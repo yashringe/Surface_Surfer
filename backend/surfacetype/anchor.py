@@ -336,17 +336,16 @@ def refine_with_lines(anchor: PlanarAnchor, rgb: np.ndarray, region: np.ndarray,
     small_rgb = cv2.resize(rgb, (int(round(Wf * s)), int(round(Hf * s))), interpolation=cv2.INTER_AREA) if s < 1 else rgb
     small_reg = cv2.resize(region.astype(np.uint8), small_rgb.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
     near = cv2.dilate(small_reg.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    segs = detect_segments(cv2.cvtColor(small_rgb, cv2.COLOR_RGB2GRAY), min_len_frac=0.015)
-    if len(segs) < 8:
-        return None
+    gray = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2GRAY)
+    # Lift contrast locally so faint mortar joints on a wall in shade still register.
+    gray = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
+    segs = detect_segments(gray, min_len_frac=0.015)
     h, w = near.shape
     ends_in = lambda xs, ys: near[np.clip(ys.astype(int), 0, h - 1), np.clip(xs.astype(int), 0, w - 1)]
     keep = ends_in(segs[:, 0], segs[:, 1]) & ends_in(segs[:, 2], segs[:, 3]) & ends_in(
         (segs[:, 0] + segs[:, 2]) / 2, (segs[:, 1] + segs[:, 3]) / 2)
-    segs = segs[keep] / s
-    if len(segs) < 8:
-        return None
-    vps = find_vanishing_points(segs, max_vps=3, max_deg=1.0, min_inliers=6)
+    segs = segs[keep] / s if len(segs) else segs
+    vps = find_vanishing_points(segs, max_vps=3, max_deg=1.0, min_inliers=6) if len(segs) >= 8 else []
     lengths = np.hypot(segs[:, 2] - segs[:, 0], segs[:, 3] - segs[:, 1])
 
     def tilt_from_vertical(vp) -> float:
@@ -356,16 +355,23 @@ def refine_with_lines(anchor: PlanarAnchor, rgb: np.ndarray, region: np.ndarray,
 
     horizontal = [vp for vp in vps if tilt_from_vertical(vp) > 25]
     vertical = [vp for vp in vps if tilt_from_vertical(vp) < 10]
-    if not horizontal:
-        return None
-    hv = max(horizontal, key=lambda vp: vp.strength)
-    # Enough support: lines covering at least half the surface's width in total.
     xs = np.nonzero(region.any(0))[0]
-    if hv.strength < 0.5 * (xs.max() - xs.min() + 1) or len(hv.inliers) < 8:
-        return None
+    hv = max(horizontal, key=lambda vp: vp.strength) if horizontal else None
+    # Enough support: lines covering at least half the surface's width in total.
+    if hv is not None and (hv.strength < 0.5 * (xs.max() - xs.min() + 1) or len(hv.inliers) < 8):
+        hv = None
+    if hv is not None:
+        h1 = hv.point.astype(np.float64)
+        cue = f"{len(hv.inliers)} lines on the surface"
+    else:
+        # No visible courses (a wall in shade, render, paint): use the surface's own top and
+        # bottom edges, e.g. the roof line and the ground line, which are horizontal on a wall.
+        h1 = _vp_from_outline(region)
+        if h1 is None:
+            return None
+        cue = "the surface's top and bottom edges"
 
     H0 = anchor.H / np.linalg.norm(anchor.H[:, 2])
-    h1 = hv.point.astype(np.float64)
     if h1 @ H0[:, 0] < 0:
         h1 = -h1
     h2 = vertical[0].point.astype(np.float64) if vertical else H0[:, 1].copy()
@@ -422,6 +428,54 @@ def refine_with_lines(anchor: PlanarAnchor, rgb: np.ndarray, region: np.ndarray,
     rect = np.array([[0, 0], [size[0], 0], [size[0], size[1]], [0, size[1]]], np.float64)
     quad = cv2.perspectiveTransform(rect.reshape(-1, 1, 2), H).reshape(-1, 2)
     notes = [t for t in anchor.notes if not t.startswith("surface measured from depth")]
-    notes.append(f"perspective from {len(hv.inliers)} lines on the surface, scale from depth: "
+    notes.append(f"perspective from {cue}, scale from depth: "
                  f"{size[0]:.1f} m wide, {size[1]:.1f} m tall")
     return PlanarAnchor(quad, size, H, n, anchor.K, anchor.mask, notes, plane_c=c_new)
+
+
+def _fit_line_ransac(xs: np.ndarray, ys: np.ndarray, tol: float, iters: int = 300,
+                     seed: int = 0) -> tuple[np.ndarray, float] | None:
+    """Homogeneous line through most of the points (x, y) within `tol` pixels, and the inlier share."""
+    if len(xs) < 20:
+        return None
+    rng = np.random.default_rng(seed)
+    P = np.c_[xs, ys, np.ones(len(xs))].astype(np.float64)
+    best, best_in = None, None
+    for _ in range(iters):
+        i, j = rng.choice(len(P), 2, replace=False)
+        if abs(xs[i] - xs[j]) < 0.1 * (xs.max() - xs.min() + 1):
+            continue
+        L = np.cross(P[i], P[j])
+        L /= np.linalg.norm(L[:2])
+        inl = np.abs(P @ L) < tol
+        if best_in is None or inl.sum() > best_in.sum():
+            best, best_in = L, inl
+    if best is None:
+        return None
+    # Refine on the inliers: y = a x + b by least squares.
+    a, b = np.polyfit(xs[best_in], ys[best_in], 1)
+    L = np.array([a, -1.0, b])
+    return L / np.linalg.norm(L[:2]), float(best_in.mean())
+
+
+def _vp_from_outline(region: np.ndarray, min_share: float = 0.6) -> np.ndarray | None:
+    """Horizontal vanishing point from the top and bottom edges of a wall's outline (the roof
+    line and the ground line). None unless both edges are straight over most of the width."""
+    cols = np.nonzero(region.any(0))[0]
+    if len(cols) < 40:
+        return None
+    step = max(1, len(cols) // 400)
+    cols = cols[::step]
+    top = np.argmax(region[:, cols], axis=0)
+    bottom = region.shape[0] - 1 - np.argmax(region[::-1, cols], axis=0)
+    height = float(np.median(bottom - top))
+    if height < 20:
+        return None
+    tol = max(2.0, 0.015 * height)
+    t = _fit_line_ransac(cols.astype(float), top.astype(float), tol)
+    b = _fit_line_ransac(cols.astype(float), bottom.astype(float), tol, seed=1)
+    if t is None or b is None or t[1] < min_share or b[1] < min_share:
+        return None
+    vp = np.cross(t[0], b[0])
+    n = np.linalg.norm(vp)
+    return vp / n if n > 0 else None
