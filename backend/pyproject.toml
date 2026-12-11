@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "surfacetype"
+version = "0.1.0"
+description = "Scene-aware surface writing: analysis and inference service"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.167",
+  "uvicorn>=0.56",
+  "python-multipart>=0.0.34",
+  "numpy>=2",
+  "opencv-python-headless>=4.10",
+  "pillow>=11",
+  "pydantic>=2.10",
+  "pydantic-settings>=2.6",
+]
+
+[project.optional-dependencies]
+# Learned models. Install torch first (CPU or CUDA build, see README), then one of:
+#   pip install -e ".[models]"      SAM 2.1 tiny + MoGe-2 small, runs on a laptop CPU
+#   pip install -e ".[gpu-models]"  adds SAM 3 (needs an NVIDIA GPU)
+# and MoGe itself, without its GPU-only extras:
+#   pip install --no-deps "moge @ git+https://github.com/microsoft/MoGe.git"
+models = ["torch>=2.4", "torchvision>=0.19", "transformers>=5.0", "scipy>=1.8", "huggingface-hub"]
+gpu-models = ["surfacetype[models]", "sam3>=0.1.4"]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[tool.setuptools.packages.find]
+include = ["surfacetype*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
