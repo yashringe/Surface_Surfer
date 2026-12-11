@@ -36,6 +36,7 @@ from .anchor import (
 from .pipeline import ANALYSIS_VERSION, analyze
 from .render import surface_appearance
 from .vision.geometry_utils import unproject
+from .vision.planar import restrict_to_plane
 from .store import ImageStore, NotFound, StoreError
 
 
@@ -131,6 +132,23 @@ def _depth_check(store: ImageStore, image_id: str, mask: np.ndarray, normal: np.
     return {"angle_deg": round(angle, 1), "inlier_ratio": round(inliers, 3), "normal": [float(v) for v in n]}
 
 
+def _trim_to_plane(store: ImageStore, image_id: str, mask: np.ndarray, seeds: list[tuple[float, float]]) -> np.ndarray | None:
+    """Cut a click selection down to the flat surface under the clicks, when a depth model ran."""
+    a = store.load_analysis(image_id)
+    if not a or not a["geometry"]["metric"]:
+        return None
+    try:
+        depth = store.load_array(image_id, "depth")
+        normals = store.load_array(image_id, "normals")
+        valid = store.load_array(image_id, "valid")
+    except Exception:
+        return None
+    K = np.array(a["camera"]["intrinsics"], dtype=np.float64)
+    K[:2] *= a["analysis_size"]["scale"]
+    trim = restrict_to_plane(mask, seeds, depth, normals, valid, K)
+    return trim.mask if trim is not None else None
+
+
 def create_app(settings: Settings = default_settings) -> FastAPI:
     app = FastAPI(title="SurfaceType", version=__version__)
     app.add_middleware(
@@ -209,7 +227,13 @@ def create_app(settings: Settings = default_settings) -> FastAPI:
             labels=[p.label for p in req.points],
             box=req.box,
         )
-        return _mask_out(models.segmenter().segment(image_id, rgb, prompt))
+        result = models.segmenter().segment(image_id, rgb, prompt)
+        seeds = [(p.x, p.y) for p in req.points if p.label == 1]
+        trimmed = _trim_to_plane(store, image_id, result.mask, seeds) if seeds else None
+        if trimmed is not None:
+            result = SegmentResult(mask=trimmed, score=result.score, source=result.source, logits=result.logits,
+                                   label=result.label)
+        return _mask_out(result)
 
     @app.post("/api/images/{image_id}/anchors", response_model=AnchorOut)
     def make_anchor(image_id: str, req: AnchorRequest) -> AnchorOut:

@@ -88,3 +88,40 @@ def test_text_renders_without_system_fonts():
 
     cov = rasterize_text(TextItem("SAM", (0.5, 0.2), 0.2, font_path="no-such-font.ttf"), (1.0, 0.4), 500)
     assert cov.max() > 0.9 and 0.02 < cov.mean() < 0.5
+
+
+def _corner_scene(w: int = 200, h: int = 120):
+    """Two walls meeting at a vertical corner in the middle of the image, viewed head-on."""
+    from surfacetype.vision.geometry_utils import intrinsics_matrix, normals_from_points, unproject
+
+    K = intrinsics_matrix(150.0, w, h)
+    u = (np.arange(w) + 0.5 - w / 2) / K[0, 0]
+    # Left wall: z = 6 + 4u (receding to the left), right wall: z = 6 - 4u; corner at u = 0.
+    z = np.where(u < 0, 6 - 4 * u, 6 + 4 * u).astype(np.float32)
+    depth = np.repeat(z[None], h, 0)
+    normals = normals_from_points(unproject(depth, K))
+    return depth, normals, np.ones((h, w), bool), K
+
+
+def test_plane_trim_cuts_selection_at_the_corner():
+    from surfacetype.vision.planar import restrict_to_plane
+
+    depth, normals, valid, K = _corner_scene()
+    H, W = 480, 800  # full resolution: 4x the geometry layers
+    mask = np.zeros((H, W), bool)
+    mask[40:440, 40:760] = True  # SAM-style selection spanning both walls
+    trim = restrict_to_plane(mask, [(200.0, 240.0)], depth, normals, valid, K)
+    assert trim is not None
+    left = np.zeros_like(mask)
+    left[40:440, 40:400] = True
+    assert iou(trim.mask, left) > 0.95
+    assert not (trim.mask & ~mask).any()  # never adds pixels the segmenter left out
+
+
+def test_plane_trim_gives_up_without_geometry_under_the_click():
+    from surfacetype.vision.planar import restrict_to_plane
+
+    depth, normals, valid, K = _corner_scene()
+    valid[:] = False
+    mask = np.ones((480, 800), bool)
+    assert restrict_to_plane(mask, [(200.0, 240.0)], depth, normals, valid, K) is None
