@@ -97,6 +97,9 @@ def corner_scene(width: int = 960, height: int = 640) -> dict:
     img[:] = (170, 200, 235)
     img[building & onA] = (150, 70, 55)
     img[building & ~onA] = (120, 55, 45)
+    # Mortar courses every 0.25 m of height, as on a brick wall.
+    courses = building & ~(P[..., 1] % 0.25 < 0.03)
+    img[building & ~courses] = (205, 195, 185)
     img[win] = (60, 70, 80)
     img[tree] = (60, 110, 50)
     rng = np.random.default_rng(1)

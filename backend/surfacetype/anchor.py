@@ -26,6 +26,7 @@ class PlanarAnchor:
     K: np.ndarray  # camera intrinsics used
     mask: np.ndarray  # HxW bool, the visible surface pixels
     notes: list[str] = field(default_factory=list)
+    plane_c: float | None = None  # n . X = plane_c (metres), when measured from depth
 
     def to_surface(self, xy: np.ndarray) -> np.ndarray:
         """Image points (N,2) to surface coordinates (N,2)."""
@@ -315,4 +316,112 @@ def metric_anchor(region: np.ndarray, n: np.ndarray, c: float, K: np.ndarray, vi
     quad = cv2.perspectiveTransform(rect.reshape(-1, 1, 2), H).reshape(-1, 2)
     out_notes = list(notes or [])
     out_notes.append(f"surface measured from depth: {size[0]:.1f} m wide, {size[1]:.1f} m tall")
-    return PlanarAnchor(quad, size, H, n, K_full, visible_full, out_notes)
+    return PlanarAnchor(quad, size, H, n, K_full, visible_full, out_notes, plane_c=float(c))
+
+
+def refine_with_lines(anchor: PlanarAnchor, rgb: np.ndarray, region: np.ndarray,
+                      max_side: int = 1280) -> PlanarAnchor | None:
+    """Correct a depth-measured anchor's perspective with the surface's own straight lines.
+
+    Depth models get a wall's position right but its angle only roughly; brick courses,
+    window frames and roof lines pin it down exactly. The lines inside the surface give a
+    horizontal vanishing point (and a vertical one, if the verticals converge). A homography
+    whose first two columns are those vanishing points draws text that converges exactly as
+    the wall's lines do; the depth anchor then only sets the scale (metres) and the origin.
+    Returns None when the surface has too few lines to trust."""
+    from .vision.lines import detect_segments, find_vanishing_points
+
+    Hf, Wf = region.shape
+    s = min(1.0, max_side / max(Hf, Wf))
+    small_rgb = cv2.resize(rgb, (int(round(Wf * s)), int(round(Hf * s))), interpolation=cv2.INTER_AREA) if s < 1 else rgb
+    small_reg = cv2.resize(region.astype(np.uint8), small_rgb.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+    near = cv2.dilate(small_reg.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    segs = detect_segments(cv2.cvtColor(small_rgb, cv2.COLOR_RGB2GRAY), min_len_frac=0.015)
+    if len(segs) < 8:
+        return None
+    h, w = near.shape
+    ends_in = lambda xs, ys: near[np.clip(ys.astype(int), 0, h - 1), np.clip(xs.astype(int), 0, w - 1)]
+    keep = ends_in(segs[:, 0], segs[:, 1]) & ends_in(segs[:, 2], segs[:, 3]) & ends_in(
+        (segs[:, 0] + segs[:, 2]) / 2, (segs[:, 1] + segs[:, 3]) / 2)
+    segs = segs[keep] / s
+    if len(segs) < 8:
+        return None
+    vps = find_vanishing_points(segs, max_vps=3, max_deg=1.0, min_inliers=6)
+    lengths = np.hypot(segs[:, 2] - segs[:, 0], segs[:, 3] - segs[:, 1])
+
+    def tilt_from_vertical(vp) -> float:
+        d = segs[vp.inliers, 2:] - segs[vp.inliers, :2]
+        ang = np.degrees(np.arctan2(np.abs(d[:, 0]), np.abs(d[:, 1])))
+        return float(np.average(ang, weights=lengths[vp.inliers]))
+
+    horizontal = [vp for vp in vps if tilt_from_vertical(vp) > 25]
+    vertical = [vp for vp in vps if tilt_from_vertical(vp) < 10]
+    if not horizontal:
+        return None
+    hv = max(horizontal, key=lambda vp: vp.strength)
+    # Enough support: lines covering at least half the surface's width in total.
+    xs = np.nonzero(region.any(0))[0]
+    if hv.strength < 0.5 * (xs.max() - xs.min() + 1) or len(hv.inliers) < 8:
+        return None
+
+    H0 = anchor.H / np.linalg.norm(anchor.H[:, 2])
+    h1 = hv.point.astype(np.float64)
+    if h1 @ H0[:, 0] < 0:
+        h1 = -h1
+    h2 = vertical[0].point.astype(np.float64) if vertical else H0[:, 1].copy()
+    if h2 @ H0[:, 1] < 0:
+        h2 = -h2
+    o = H0[:, 2]
+
+    # Scale: the lines fix the plane's orientation; the depth anchor fixes where it is (its
+    # plane passes through the measured wall near the middle of the surface). Intersect the
+    # surface's rays with the corrected plane and read off metres along each axis.
+    if anchor.plane_c is None:
+        return None
+    K = anchor.K
+    Kinv = np.linalg.inv(K)
+    U = Kinv @ h1
+    U /= np.linalg.norm(U)
+    n = np.cross(U, Kinv @ h2)
+    n /= np.linalg.norm(n)
+    ys, xs_ = np.nonzero(region)
+    centre = np.array([xs_.mean() + 0.5, ys.mean() + 0.5, 1.0])
+    ray_c = Kinv @ centre
+    X_c = ray_c * (anchor.plane_c / (anchor.normal @ ray_c))
+    if n @ X_c > 0:
+        n = -n
+    c_new = float(n @ X_c)
+    V = np.cross(n, U)
+    if V @ (Kinv @ h2) < 0:
+        V = -V
+    rng = np.random.default_rng(0)
+    pick = rng.choice(len(xs_), size=min(4000, len(xs_)), replace=False)
+    pts = np.c_[xs_[pick] + 0.5, ys[pick] + 0.5].astype(np.float64)
+    rays = Kinv @ np.c_[pts, np.ones(len(pts))].T
+    denom = n @ rays
+    if np.any(np.abs(denom) < 1e-9):
+        return None
+    X = rays * (c_new / denom)
+    H1 = np.column_stack([h1, h2, o])
+    uv1 = cv2.perspectiveTransform(pts.reshape(-1, 1, 2), np.linalg.inv(H1)).reshape(-1, 2)
+    a = np.polyfit(U @ X, uv1[:, 0], 1)[0]  # H1 units per metre along u
+    b = np.polyfit(V @ X, uv1[:, 1], 1)[0]
+    if not (np.isfinite(a) and np.isfinite(b)) or a <= 0 or b <= 0:
+        return None
+    H = H1 @ np.diag([a, b, 1.0])  # surface metres -> image
+    # Re-measure the surface's extent in the corrected coordinates.
+    uv2 = cv2.perspectiveTransform(np.c_[xs_ + 0.5, ys + 0.5].reshape(-1, 1, 2).astype(np.float64),
+                                   np.linalg.inv(H)).reshape(-1, 2)
+    u0, u1 = np.percentile(uv2[:, 0], [0.5, 99.5])
+    v0, v1 = np.percentile(uv2[:, 1], [0.5, 99.5])
+    H = H @ np.array([[1, 0, u0], [0, 1, v0], [0, 0, 1.0]])
+    H /= H[2, 2]
+    size = (float(u1 - u0), float(v1 - v0))
+    if min(size) <= 0 or max(size) / max(min(size), 1e-6) > 50:
+        return None
+    rect = np.array([[0, 0], [size[0], 0], [size[0], size[1]], [0, size[1]]], np.float64)
+    quad = cv2.perspectiveTransform(rect.reshape(-1, 1, 2), H).reshape(-1, 2)
+    notes = [t for t in anchor.notes if not t.startswith("surface measured from depth")]
+    notes.append(f"perspective from {len(hv.inliers)} lines on the surface, scale from depth: "
+                 f"{size[0]:.1f} m wide, {size[1]:.1f} m tall")
+    return PlanarAnchor(quad, size, H, n, anchor.K, anchor.mask, notes, plane_c=c_new)

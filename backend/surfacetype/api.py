@@ -35,6 +35,7 @@ from .anchor import (
     plane_from_points,
     planar_region,
     quad_fit_score,
+    refine_with_lines,
     visible_with_corrected_corners,
 )
 from .pipeline import ANALYSIS_VERSION, analyze
@@ -157,7 +158,7 @@ def _trim_to_plane(store: ImageStore, image_id: str, mask: np.ndarray, seeds: li
 
 
 def _measured_face(store: ImageStore, image_id: str, mask: np.ndarray,
-                   seed: tuple[float, float] | None):
+                   seed: tuple[float, float] | None, rgb: np.ndarray | None = None):
     """One planar face of the selection, measured from the depth model: the face under `seed`,
     without other faces, things in front (trees, poles) or recesses (windows, doors).
     Returns (anchor, full-resolution visible mask) or None when there is no usable depth."""
@@ -196,6 +197,8 @@ def _measured_face(store: ImageStore, image_id: str, mask: np.ndarray,
         return None
     if not np.all(np.isfinite(anchor.H)) or min(anchor.size) <= 0:
         return None
+    if rgb is not None:
+        anchor = refine_with_lines(anchor, rgb, visible) or anchor
     dropped = 1 - visible.sum() / mask.sum()
     if dropped > 0.05:
         anchor.notes.append(f"kept the clicked face only: {dropped:.0%} of the selection is another face, "
@@ -306,7 +309,7 @@ def create_app(settings: Settings = default_settings) -> FastAPI:
             quad = order_quad(np.array(req.quad, dtype=np.float64))
             visible = visible_with_corrected_corners(mask, quad, rgb)
         else:
-            measured = _measured_face(store, image_id, mask, req.seed)
+            measured = _measured_face(store, image_id, mask, req.seed, rgb)
             if measured is not None:
                 anchor, region = measured
                 app_ = surface_appearance(rgb, region)

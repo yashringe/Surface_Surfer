@@ -151,4 +151,40 @@ def test_anchor_endpoint_keeps_clicked_face_with_depth(tmp_path):
     assert (vis & s["faceA"] & ~s["tree"] & ~s["window"]).sum() > 0.85 * (s["faceA"] & ~s["tree"] & ~s["window"]).sum()
     n = np.array(a["normal"])
     assert np.degrees(np.arccos(min(1.0, abs(n @ s["nA"])))) < 5
-    assert any("measured from depth" in t for t in a["notes"])
+    assert any("measured from depth" in t or "lines on the surface" in t for t in a["notes"])
+
+
+def test_lines_correct_a_wrong_depth_angle():
+    """The depth model's wall angle is off by 12 degrees; the brick courses fix the perspective."""
+    from surfacetype.anchor import metric_anchor, planar_region, refine_with_lines
+    from synthetic import corner_scene
+
+    s = corner_scene()
+    region, n, c = planar_region(s["points"], s["normals"], s["valid"], s["building"], seed=(150, 320))
+    a = np.radians(12)
+    R = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    n_bad = R @ n
+    c_bad = float(np.median(s["points"][region] @ n_bad))
+    bad = metric_anchor(region, n_bad, c_bad, s["K"], region)
+    good = refine_with_lines(bad, s["image"], region)
+    assert good is not None
+
+    # Points along one mortar course (same height on the wall) must share one v.
+    ux = np.cross(s["nA"], [0, 1.0, 0]); ux /= np.linalg.norm(ux)
+    corner = np.array([0.5, 0.0, 10.0])
+    along = np.linspace(-1.5, -6.0, 10)
+    Y = corner + along[:, None] * ux + np.array([0, -0.5, 0])
+    img_pts = (s["K"] @ Y.T).T
+    img_pts = img_pts[:, :2] / img_pts[:, 2:]
+
+    def spread(anchor):
+        uv = anchor.to_surface(img_pts)
+        return float(np.ptp(uv[:, 1])), uv
+
+    bad_spread, _ = spread(bad)
+    good_spread, uv = spread(good)
+    assert good_spread < 0.02, good_spread
+    assert good_spread < bad_spread / 3
+    # Scale still roughly metric: 4.5 m along the wall.
+    assert 3.6 < abs(uv[-1, 0] - uv[0, 0]) < 5.4
+    assert any("lines on the surface" in t for t in good.notes)
