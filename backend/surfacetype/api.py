@@ -46,6 +46,7 @@ from .pipeline import ANALYSIS_VERSION, analyze
 from .render import surface_appearance
 from .vision.geometry_utils import unproject
 from .vision.planar import restrict_to_plane
+from .vision.concepts import concept_kind, pick_surfaces
 from .vision.surfaces import refine_mask, segment_surfaces
 from .curved import curved_anchor
 from .store import ImageStore, NotFound, StoreError
@@ -128,6 +129,7 @@ class MaskOut(BaseModel):
     score: float
     source: str
     label: str | None = None
+    surface_ids: list[int] | None = None  # the surfaces this mask is made of, when it came from them
 
 
 def _png_b64(mask: np.ndarray) -> str:
@@ -553,9 +555,27 @@ def create_app(settings: Settings = default_settings) -> FastAPI:
 
     @app.post("/api/images/{image_id}/propose", response_model=list[MaskOut])
     def propose(image_id: str, req: ProposeRequest) -> list[MaskOut]:
+        img = store.get(image_id)
         rgb = store.load_rgb(image_id)
         results = models.segmenter().propose(image_id, rgb, req.concept)
-        return [_mask_out(r) for r in results[: req.max_results]]
+        if results:
+            return [_mask_out(r) for r in results[: req.max_results]]
+        # A segmenter without text prompts (SAM 2) finds nothing by name: pick from the surfaces
+        # the depth model found, by which way they face, where they sit and how big they are.
+        if concept_kind(req.concept) is None:
+            return []
+        found = _surfaces(store, image_id)
+        if found is None:
+            return []
+        labels, info = found
+        picks = pick_surfaces(info["surfaces"], req.concept, img.height)[: req.max_results]
+        out = []
+        for rank, sfc in enumerate(picks):
+            m = refine_mask(labels, [sfc["id"]], rgb)
+            mo = _mask_out(SegmentResult(mask=m, score=round(1.0 - 0.1 * rank, 2), source="surfaces", label=req.concept))
+            mo.surface_ids = [sfc["id"]]
+            out.append(mo)
+        return out
 
     return app
 

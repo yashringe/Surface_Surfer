@@ -10,7 +10,7 @@ from PIL import Image
 from surfacetype.api import create_app
 from surfacetype.config import Settings
 from surfacetype.store import ImageStore
-from synthetic import cloth_scene, corner_scene
+from synthetic import cloth_scene, corner_scene, wall_ground_scene
 
 
 def _with_depth(tmp_path, s):
@@ -165,3 +165,27 @@ def test_broad_folds_wrap_when_their_surfaces_are_selected_together(tmp_path):
     gx0 = int((xs[0] + 2) * g["width"] / s["cloth"].shape[1])
     gx1 = int((xs[-1] - 2) * g["width"] / s["cloth"].shape[1])
     assert abs((gr[gx1, 0] - gr[gx0, 0]) - arc) < 0.08 * arc
+
+
+def test_find_wall_and_ground_by_name_without_text_prompts(tmp_path):
+    """The classic segmenter (like SAM 2) has no text prompts: "wall" and "ground" are picked
+    from the depth model's surfaces instead, returned with the surface ids they came from."""
+    s = wall_ground_scene()
+    c, iid = _with_depth(tmp_path, s)
+    for concept, truth, other in (("wall", "wall", "ground"), ("ground", "ground", "wall")):
+        r = c.post(f"/api/images/{iid}/propose", json={"concept": concept})
+        assert r.status_code == 200, r.text
+        found = r.json()
+        assert found and found[0]["source"] == "surfaces" and found[0]["surface_ids"]
+        m = _decode(found[0]["mask_png"]) > 127
+        assert (m & s[truth]).sum() > 0.85 * s[truth].sum()
+        assert (m & s[other]).sum() < 0.05 * s[other].sum()
+    # On the building corner both sides are walls; the bigger one comes first, then the other.
+    s = corner_scene()
+    c, iid = _with_depth(tmp_path / "corner", s)
+    found = c.post(f"/api/images/{iid}/propose", json={"concept": "wall"}).json()
+    assert len(found) >= 2
+    hits = [max(("faceA", "faceB"), key=lambda f: ((_decode(x["mask_png"]) > 127) & s[f]).sum()) for x in found[:2]]
+    assert set(hits) == {"faceA", "faceB"}
+    # A name it has no geometric meaning for finds nothing, rather than a wrong surface.
+    assert c.post(f"/api/images/{iid}/propose", json={"concept": "poster"}).json() == []

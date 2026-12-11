@@ -46,6 +46,8 @@ export interface MaskResult {
   score: number;
   source: string;
   label: string | null;
+  /** The surfaces this mask is made of, when it was picked from them. */
+  surface_ids?: number[] | null;
 }
 
 async function json<T>(res: Response): Promise<T> {

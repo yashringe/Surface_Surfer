@@ -255,6 +255,27 @@ export function App() {
 
   const hovered = surfaces?.surfaces.find((sf) => sf.id === hover);
 
+  /** Select the wall (or ground) by name, picked from the surfaces by which way they face.
+   *  Pressing again moves on to the next candidate, such as the building's other side. */
+  const findSurface = async (concept: string) => {
+    if (!image) return;
+    setBusy(true);
+    try {
+      const ids = (await api.propose(image.id, concept)).flatMap((m) => m.surface_ids ?? []);
+      if (ids.length === 0) {
+        setError(`No surface here looks like ${concept === "ground" ? "the ground" : `a ${concept}`}. Click on it instead.`);
+        return;
+      }
+      setError(null);
+      const at = chosen.length === 1 ? ids.indexOf(chosen[0]) : -1;
+      await updateSelection([ids[(at + 1) % ids.length]], []);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const autoSelect = async (concept: string) => {
     if (!image) return;
     setBusy(true);
@@ -348,6 +369,10 @@ export function App() {
                         : "Point at a surface to see what it is."}
                     </p>
                     <div className="row">
+                      <button onClick={() => findSurface("wall")} disabled={busy} title="Press again for the next wall">Find wall</button>
+                      <button onClick={() => findSurface("ground")} disabled={busy}>Find ground</button>
+                    </div>
+                    <div className="row">
                       <button onClick={() => updateSelection(chosen, clicks.slice(0, -1))} disabled={busy || clicks.length === 0}>Undo cut</button>
                       <button onClick={() => updateSelection([], [])} disabled={busy || (chosen.length === 0 && !mask)}>Clear</button>
                     </div>
@@ -357,7 +382,10 @@ export function App() {
                     <p className="hint">Click the surface to include it. Right click or Shift+click to exclude.</p>
                     {surfaces?.note && <p className="hint">{surfaces.note}.</p>}
                     <div className="row">
-                      <button onClick={() => autoSelect("wall")} disabled={busy}>Find wall</button>
+                      {/* Finding by name needs text prompts (SAM 3); without depth there are no surfaces to pick from. */}
+                      {/sam\s*3/i.test(analysis?.segmenter ?? "") && (
+                        <button onClick={() => autoSelect("wall")} disabled={busy}>Find wall</button>
+                      )}
                       <button onClick={() => runSegment(clicks.slice(0, -1))} disabled={busy || clicks.length === 0}>Undo click</button>
                       <button onClick={() => runSegment([])} disabled={busy || (clicks.length === 0 && !mask)}>Clear</button>
                     </div>
