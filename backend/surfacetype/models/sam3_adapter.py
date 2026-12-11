@@ -12,7 +12,7 @@ from collections import OrderedDict
 
 import numpy as np
 
-from .base import Prompt, SegmentResult
+from .base import Prompt, SegmentResult, pick_surface_mask
 
 
 class Sam3Segmenter:
@@ -62,9 +62,10 @@ class Sam3Segmenter:
                 kwargs["box"] = np.asarray(prompt.box, np.float32)
             single = len(prompt.points) == 1 and prompt.box is None
             masks, ious, low_res = self.model.predict_inst(state, multimask_output=single, **kwargs)
-        best = int(np.argmax(ious))
+        m = np.asarray(masks) > 0.5
+        best = pick_surface_mask(m, np.asarray(ious)) if single else int(np.argmax(ious))
         return SegmentResult(
-            mask=np.asarray(masks[best]) > 0.5,
+            mask=m[best],
             score=float(ious[best]),
             source=self.name,
             logits=np.asarray(low_res[best]),

@@ -24,6 +24,7 @@ dependencies = [
 #   pip install -e ".[gpu-models]"  adds SAM 3 (needs an NVIDIA GPU)
 # and MoGe itself, without its GPU-only extras:
 #   pip install --no-deps "moge @ git+https://github.com/microsoft/MoGe.git"
+#   pip install "utils3d_moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
 models = ["torch>=2.4", "torchvision>=0.19", "transformers>=5.0", "scipy>=1.8", "huggingface-hub"]
 gpu-models = ["surfacetype[models]", "sam3>=0.1.4"]
 dev = ["pytest>=8", "httpx>=0.27"]

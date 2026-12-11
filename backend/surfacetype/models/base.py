@@ -58,3 +58,15 @@ class Segmenter(Protocol):
 
     def propose(self, key: str, rgb: np.ndarray, concept: str) -> list[SegmentResult]:
         """Automatic selection by concept name, such as "wall". May return []."""
+
+
+def pick_surface_mask(masks: np.ndarray, scores: np.ndarray, margin: float = 0.15) -> int:
+    """Choose among SAM's multimask outputs for one click.
+
+    SAM returns nested masks (a brick, a patch of bricks, the whole wall) and ranks them by
+    predicted quality, which often favours the smallest. SurfaceType selects surfaces, so take
+    the largest mask whose quality is within `margin` of the best."""
+    best = float(np.max(scores))
+    areas = masks.reshape(len(masks), -1).sum(1)
+    ok = [i for i in range(len(masks)) if scores[i] >= max(0.5, best - margin)] or [int(np.argmax(scores))]
+    return max(ok, key=lambda i: areas[i])

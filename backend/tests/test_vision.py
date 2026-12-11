@@ -70,3 +70,21 @@ def test_classic_geometry_is_flagged_low_confidence():
     g = ClassicGeometry().estimate(building_scene()["image"])
     assert not g.metric and g.confidence.max() <= 0.1
     assert g.intrinsics[0, 0] > 0
+
+
+def test_pick_surface_mask_prefers_whole_surface():
+    from surfacetype.models.base import pick_surface_mask
+
+    masks = np.zeros((3, 10, 10), bool)
+    masks[0, :2, :2] = True  # a brick
+    masks[1, :5, :5] = True  # a patch
+    masks[2] = True  # the wall
+    assert pick_surface_mask(masks, np.array([0.95, 0.9, 0.85])) == 2
+    assert pick_surface_mask(masks, np.array([0.95, 0.9, 0.6])) == 1  # whole-wall mask too unsure
+
+
+def test_text_renders_without_system_fonts():
+    from surfacetype.render import TextItem, rasterize_text
+
+    cov = rasterize_text(TextItem("SAM", (0.5, 0.2), 0.2, font_path="no-such-font.ttf"), (1.0, 0.4), 500)
+    assert cov.max() > 0.9 and 0.02 < cov.mean() < 0.5

@@ -19,7 +19,39 @@ from PIL import Image, ImageDraw, ImageFont
 from .anchor import PlanarAnchor
 from .vision.filters import to_linear, to_srgb_u8
 
-DEFAULT_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+# Bold sans-serif fonts that ship with Windows, macOS and common Linux distributions.
+_BOLD_FONTS = [
+    "C:/Windows/Fonts/segoeuib.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "DejaVuSans-Bold.ttf",  # bare names are looked up by FreeType in system font folders
+    "arialbd.ttf",
+]
+
+
+def _first_font() -> str | None:
+    for path in _BOLD_FONTS:
+        try:
+            ImageFont.truetype(path, 12)
+            return path
+        except OSError:
+            continue
+    return None
+
+
+DEFAULT_FONT = _first_font()
+
+
+def _font(path: str | None, size: int) -> ImageFont.FreeTypeFont:
+    if path:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            pass
+    return ImageFont.load_default(size=size)  # Pillow's bundled font, always available
 
 
 @dataclass
@@ -28,7 +60,7 @@ class TextItem:
     center: tuple[float, float]  # surface coordinates (u, v)
     height: float  # cap height in surface units
     rotation_deg: float = 0.0
-    font_path: str = DEFAULT_FONT
+    font_path: str | None = DEFAULT_FONT
 
 
 @dataclass
@@ -47,9 +79,9 @@ def rasterize_text(item: TextItem, size: tuple[float, float], px_per_unit: float
     canvas = Image.new("L", (W, H), 0)
     cap_px = item.height * px_per_unit
     # Find the font size whose cap height ("H" glyph) matches the requested height.
-    probe = ImageFont.truetype(item.font_path, 200)
+    probe = _font(item.font_path, 200)
     bb = probe.getbbox("H")
-    font = ImageFont.truetype(item.font_path, max(4, int(round(200 * cap_px / (bb[3] - bb[1])))))
+    font = _font(item.font_path, max(4, int(round(200 * cap_px / (bb[3] - bb[1])))))
     tb = font.getbbox(item.text)
     tw, th = tb[2] - tb[0], tb[3] - tb[1]
     layer = Image.new("L", (tw + 4, th + 4), 0)

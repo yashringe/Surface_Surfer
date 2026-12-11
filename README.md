@@ -61,7 +61,11 @@ cd backend
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[models]"
 pip install --no-deps "moge @ git+https://github.com/microsoft/MoGe.git"
+pip install "utils3d_moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
 ```
+
+(MoGe is installed without its own dependency list because that list includes GPU-only
+packages; `utils3d_moge` is the one piece of it MoGe-2 needs, pinned to MoGe's version.)
 
 Restart the backend. After the first photo, the header should show
 `sam2.1 (sam2.1-hiera-tiny) on cpu` and `moge-2-vits-normal on cpu`. Expect a few seconds

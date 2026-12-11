@@ -12,7 +12,7 @@ from collections import OrderedDict
 
 import numpy as np
 
-from .base import Prompt, SegmentResult
+from .base import Prompt, SegmentResult, pick_surface_mask
 
 
 class Sam2Segmenter:
@@ -70,9 +70,10 @@ class Sam2Segmenter:
                 out = self.model(image_embeddings=emb, multimask_output=single, **model_in)
             masks = self.processor.post_process_masks(out.pred_masks.cpu(), original_sizes)[0]  # (1, M, H, W)
             ious = out.iou_scores[0, 0].float().cpu().numpy()  # (M,)
-        best = int(np.argmax(ious))
+        m = masks[0].numpy().astype(bool)
+        best = pick_surface_mask(m, ious) if single else int(np.argmax(ious))
         return SegmentResult(
-            mask=masks[0, best].numpy().astype(bool),
+            mask=m[best],
             score=float(np.clip(ious[best], 0, 1)),
             source=self.name,
         )
