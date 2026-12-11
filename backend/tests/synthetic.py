@@ -108,3 +108,82 @@ def corner_scene(width: int = 960, height: int = 640) -> dict:
     return {"image": img, "K": K, "depth": depth, "normals": normals, "points": points,
             "valid": building, "building": building, "faceA": faceA, "faceB": building & ~onA & ~tree,
             "tree": tree, "window": win, "nA": nA, "cA": cA}
+
+
+def cloth_scene(width: int = 640, height: int = 480) -> dict:
+    """A curtain with vertical folds hanging 4 m in front of a flat back wall at 6 m.
+    The cloth's depth follows z = 4 + 0.12 sin(2 pi X / 0.6) (X across, metres)."""
+    f = 0.9 * width
+    K = np.array([[f, 0, width / 2], [0, f, height / 2], [0, 0, 1.0]])
+    u, v = np.meshgrid(np.arange(width) + 0.5, np.arange(height) + 0.5)
+    rx, ry = (u - K[0, 2]) / f, (v - K[1, 2]) / f
+    # Solve z = 4 + a sin(k x) with x = rx z by fixed-point iteration (converges: |a k rx| < 1).
+    a, k = 0.12, 2 * np.pi / 0.6
+    z = np.full_like(rx, 4.0)
+    for _ in range(30):
+        z = 4.0 + a * np.sin(k * rx * z)
+    X, Y = rx * z, ry * z
+    cloth = (np.abs(X) < 1.1) & (Y > -1.0) & (Y < 1.0)
+    depth = np.where(cloth, z, 6.0)
+    points = np.stack([rx * depth, ry * depth, depth], -1).astype(np.float32)
+    # Normals: cloth surface z - a sin(k x) = 4 -> gradient (-a k cos(kx), 0, 1), facing camera.
+    nc = np.stack([a * k * np.cos(k * X), np.zeros_like(X), -np.ones_like(X)], -1)
+    nc /= np.linalg.norm(nc, axis=-1, keepdims=True)
+    normals = np.where(cloth[..., None], nc, np.array([0, 0, -1.0])).astype(np.float32)
+    shade = np.clip(-nc @ _unit3([0.5, -0.3, -1.0]), 0.2, 1.0)  # light from the upper left
+    img = np.zeros((height, width, 3), np.float64)
+    img[:] = (200, 200, 190)
+    img[cloth] = (np.array([60, 90, 160]) * shade[cloth, None])
+    img = np.clip(img, 0, 255).astype(np.uint8)
+    return {"image": img, "K": K, "points": points, "normals": normals, "valid": np.ones_like(cloth),
+            "cloth": cloth, "wall": ~cloth, "a": a, "k": k}
+
+
+def _unit3(v):
+    v = np.asarray(v, float)
+    return -v / np.linalg.norm(v)
+
+
+def wall_ground_scene(width: int = 640, height: int = 480, fillet: float = 0.6) -> dict:
+    """A wall facing the camera 8 m away standing on the ground (camera 1.5 m above it),
+    with the crease between them rounded over `fillet` metres. Depth models blur creases like
+    this, so neighbouring normals never jump: only the region as a whole shows two planes."""
+    f = 0.9 * width
+    K = np.array([[f, 0, width / 2], [0, f, height / 2], [0, 0, 1.0]])
+    u, v = np.meshgrid(np.arange(width) + 0.5, np.arange(height) + 0.5)
+    rays = np.stack([(u - K[0, 2]) / f, (v - K[1, 2]) / f, np.ones_like(u)], -1)
+    # Profile in the (z, y) plane, y down: wall z = 8 for y < 1.5 - r, ground y = 1.5 for
+    # z < 8 - r, quarter circle of radius r centred at (8 - r, 1.5 - r) in between.
+    r, Zw, Yg = fillet, 8.0, 1.5
+    t = np.full(u.shape, np.inf)
+    nrm = np.zeros(u.shape + (3,))
+    tw = Zw / rays[..., 2]
+    yw = rays[..., 1] * tw
+    on_w = yw < Yg - r
+    t = np.where(on_w, tw, t)
+    tg = Yg / np.maximum(rays[..., 1], 1e-9)
+    zg = rays[..., 2] * tg
+    on_g = (rays[..., 1] > 0) & (zg < Zw - r) & ~on_w
+    t = np.where(on_g, tg, t)
+    # Fillet: solve |(t*ry, t*rz) - (cy, cz)| = r for the ray (in the y-z plane; x is free).
+    cy, cz = Yg - r, Zw - r
+    a = rays[..., 1] ** 2 + rays[..., 2] ** 2
+    b = -2 * (rays[..., 1] * cy + rays[..., 2] * cz)
+    cc = cy ** 2 + cz ** 2 - r ** 2
+    disc = b ** 2 - 4 * a * cc
+    tf = (-b + np.sqrt(np.maximum(disc, 0))) / (2 * a)  # far intersection: the convex side faces us
+    yf, zf = rays[..., 1] * tf, rays[..., 2] * tf
+    on_f = (disc >= 0) & (yf >= cy) & (zf >= cz) & ~on_w & ~on_g
+    t = np.where(on_f, tf, t)
+    valid = np.isfinite(t)
+    P = rays * np.where(valid, t, 1.0)[..., None]
+    nrm[on_w] = (0, 0, -1)
+    nrm[on_g] = (0, -1, 0)
+    d = np.stack([np.zeros_like(yf), yf - cy, zf - cz], -1)
+    d /= np.maximum(np.linalg.norm(d, axis=-1, keepdims=True), 1e-9)
+    nrm = np.where(on_f[..., None], -d, nrm)  # pointing back towards the camera side
+    img = np.full((height, width, 3), 150, np.uint8)
+    img[on_w] = (170, 90, 70)
+    img[on_g | on_f] = (110, 110, 100)
+    return {"image": img, "K": K, "points": P.astype(np.float32), "normals": nrm.astype(np.float32),
+            "valid": valid, "wall": on_w, "ground": on_g}

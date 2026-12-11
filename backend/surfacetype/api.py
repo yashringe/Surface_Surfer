@@ -8,12 +8,16 @@
     GET  /api/images/{id}/layers/{name}.png  debug overlay previews
     POST /api/images/{id}/segment            interactive selection from clicks and/or a box
     POST /api/images/{id}/propose            automatic selection by concept, e.g. "wall"
+    GET  /api/images/{id}/surfaces           every surface in the photo, from the depth model
+    POST /api/images/{id}/selection          a selection built from surfaces plus add/remove clicks
+    POST /api/images/{id}/anchors            surface coordinates for a selection (flat or curved)
 """
 
 from __future__ import annotations
 
 import base64
 import io
+from typing import Literal
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -42,6 +46,8 @@ from .pipeline import ANALYSIS_VERSION, analyze
 from .render import surface_appearance
 from .vision.geometry_utils import unproject
 from .vision.planar import restrict_to_plane
+from .vision.surfaces import refine_mask, segment_surfaces
+from .curved import curved_anchor
 from .store import ImageStore, NotFound, StoreError
 
 
@@ -69,6 +75,34 @@ class AnchorRequest(BaseModel):
     seed: tuple[float, float] | None = Field(
         None, description="a point on the wanted face (the first click); picks one face when the selection spans several"
     )
+    shape: Literal["auto", "flat", "curved"] = Field(
+        "auto", description="auto: curved when the depth model finds the selection is not flat"
+    )
+
+
+class SurfaceOut(BaseModel):
+    id: int  # value in labels_png
+    kind: str  # "flat" or "curved"
+    area_frac: float
+    normal: tuple[float, float, float]
+    centroid: tuple[float, float]  # full-image pixels
+    bbox: tuple[int, int, int, int]  # full-image pixels, x0, y0, x1, y1
+    depth: float  # metres
+    flatness: float
+
+
+class SurfacesOut(BaseModel):
+    available: bool  # False without a depth model: the client falls back to click selection
+    note: str | None = None
+    width: int  # label map size (the analysis resolution)
+    height: int
+    labels_png: str | None = None  # base64 8-bit PNG, pixel value = surface id, 0 = none
+    surfaces: list[SurfaceOut] = []
+
+
+class SelectionRequest(BaseModel):
+    surface_ids: list[int] = Field(default_factory=list, max_length=64)
+    points: list[ClickPoint] = Field(default_factory=list, max_length=64, description="label 1 adds, 0 removes")
 
 
 class AnchorOut(BaseModel):
@@ -82,6 +116,9 @@ class AnchorOut(BaseModel):
     appearance: dict
     notes: list[str]
     visible_png: str  # base64 PNG: where ink may appear (surface minus occluders)
+    # Curved surfaces: (u, v) in metres for every pixel, on a coarse grid covering the image.
+    # {"width", "height", "data": base64 little-endian float32, row-major, (u, v) pairs}.
+    uv_grid: dict | None = None
 
 
 class MaskOut(BaseModel):
@@ -155,6 +192,120 @@ def _trim_to_plane(store: ImageStore, image_id: str, mask: np.ndarray, seeds: li
     K[:2] *= a["analysis_size"]["scale"]
     trim = restrict_to_plane(mask, seeds, depth, normals, valid, K)
     return trim.mask if trim is not None else None
+
+
+SURFACES_VERSION = 3  # bump when segmentation changes: cached results are recomputed
+
+
+def _geometry(store: ImageStore, image_id: str):
+    """(points, normals, valid, K at analysis resolution, scale) when a depth model ran."""
+    a = store.load_analysis(image_id)
+    if not a or not a["geometry"]["metric"]:
+        return None
+    try:
+        depth = store.load_array(image_id, "depth")
+        normals = store.load_array(image_id, "normals").astype(np.float32)
+        valid = store.load_array(image_id, "valid").astype(bool)
+    except (NotFound, StoreError, OSError):
+        return None
+    s = a["analysis_size"]["scale"]
+    K = np.array(a["camera"]["intrinsics"], dtype=np.float64)
+    K[:2] *= s
+    return unproject(depth, K), normals, valid, K, s
+
+
+def _surfaces(store: ImageStore, image_id: str):
+    """Cached surface labels (analysis resolution) and their descriptions."""
+    cached = store.load_json(image_id, "surfaces")
+    if cached and cached.get("version") == SURFACES_VERSION:
+        return store.load_array(image_id, "surface_labels"), cached
+    g = _geometry(store, image_id)
+    if g is None:
+        return None
+    points, normals, valid, _K, s = g
+    labels, infos = segment_surfaces(points, normals, valid)
+    out = {"version": SURFACES_VERSION, "scale": s, "surfaces": []}
+    for i in infos:
+        out["surfaces"].append({
+            "id": i.id, "kind": i.kind, "area_frac": round(i.area_frac, 5), "normal": list(i.normal),
+            "centroid": [i.centroid[0] / s, i.centroid[1] / s],
+            "bbox": [int(i.bbox[0] / s), int(i.bbox[1] / s), int(np.ceil(i.bbox[2] / s)), int(np.ceil(i.bbox[3] / s))],
+            "depth": round(i.depth, 3), "flatness": i.flatness,
+        })
+    store.save_array(image_id, "surface_labels", labels.astype(np.uint8))
+    store.save_json(image_id, "surfaces", out)
+    return labels.astype(np.uint8), out
+
+
+def _label_at(labels: np.ndarray, x: float, y: float, W: int, H: int) -> int:
+    h, w = labels.shape
+    return int(labels[min(h - 1, int(y * h / H)), min(w - 1, int(x * w / W))])
+
+
+def _curved_out(store: ImageStore, image_id: str, mask: np.ndarray, rgb: np.ndarray,
+                seed: tuple[float, float] | None, notes: list[str]) -> "AnchorOut | None":
+    g = _geometry(store, image_id)
+    if g is None:
+        return None
+    points, _n, valid, _K, s = g
+    h, w = valid.shape
+    H, W = mask.shape
+    small = (cv2.resize(mask.astype(np.float32), (w, h), interpolation=cv2.INTER_AREA) > 0.5) & valid
+    ca = curved_anchor(points, small, None if seed is None else (seed[0] * w / W, seed[1] * h / H))
+    if ca is None:
+        return None
+    gh, gw = ca.inside.shape
+    ys, xs = np.nonzero(mask)
+    x0, y0, x1, y1 = float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)
+    # A stand-in homography (bounding box <-> surface extent) for clients that only read planes.
+    Hm = cv2.getPerspectiveTransform(
+        np.float32([[0, 0], [ca.size[0], 0], [ca.size[0], ca.size[1]], [0, ca.size[1]]]),
+        np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]))
+    app_ = surface_appearance(rgb, mask)
+    return AnchorOut(
+        kind="curved",
+        quad=[(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+        size=ca.size,
+        homography=[float(v) for v in (Hm / Hm[2, 2]).ravel()],
+        normal=(0.0, 0.0, -1.0),
+        fit_score=1.0,
+        depth_check=None,
+        appearance={"surface_albedo": app_.surface_albedo, "illuminant": [float(c) for c in app_.illuminant]},
+        notes=notes + ca.notes,
+        visible_png=_png_b64(mask),
+        # The grid covers the image: grid pixel (i, j) sits at full-image ((j + 0.5) / sx, (i + 0.5) / sy).
+        uv_grid={"width": gw, "height": gh,
+                 "data": base64.b64encode(ca.uv.astype("<f4").tobytes()).decode()},
+    )
+
+
+def _is_curved(store: ImageStore, image_id: str, mask: np.ndarray, threshold: float = 0.015) -> bool:
+    """Whether the selection is one curved surface. A selection spanning two flat faces (round
+    a building's corner) is not: it is anchored to the face under the click instead."""
+    found = _surfaces(store, image_id)
+    if found is not None:
+        labels, info = found
+        h, w = labels.shape
+        small = cv2.resize(mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+        ids, counts = np.unique(labels[small], return_counts=True)
+        keep = ids > 0
+        if keep.any():
+            main = int(ids[keep][np.argmax(counts[keep])])
+            kinds = {sf["id"]: sf["kind"] for sf in info["surfaces"]}
+            return kinds.get(main) == "curved"
+    g = _geometry(store, image_id)
+    if g is None:
+        return False
+    points, _n, valid, _K, _s = g
+    h, w = valid.shape
+    small = (cv2.resize(mask.astype(np.float32), (w, h), interpolation=cv2.INTER_AREA) > 0.5) & valid
+    X = points[small]
+    if len(X) < 50:
+        return False
+    c = X.mean(0)
+    _, _, vt = np.linalg.svd(X - c, full_matrices=False)
+    rms = float(np.sqrt(np.mean(((X - c) @ vt[-1]) ** 2)))
+    return rms / max(float(np.median(X[:, 2])), 1e-6) > threshold
 
 
 def _measured_face(store: ImageStore, image_id: str, mask: np.ndarray,
@@ -309,6 +460,11 @@ def create_app(settings: Settings = default_settings) -> FastAPI:
             quad = order_quad(np.array(req.quad, dtype=np.float64))
             visible = visible_with_corrected_corners(mask, quad, rgb)
         else:
+            if req.shape == "curved" or (req.shape == "auto" and _is_curved(store, image_id, mask)):
+                curved = _curved_out(store, image_id, mask, rgb, req.seed,
+                                     [] if req.shape == "curved" else ["the depth model finds this surface curved"])
+                if curved is not None:
+                    return curved
             measured = _measured_face(store, image_id, mask, req.seed, rgb)
             if measured is not None:
                 anchor, region = measured
@@ -347,6 +503,53 @@ def create_app(settings: Settings = default_settings) -> FastAPI:
             notes=notes,
             visible_png=_png_b64(visible),
         )
+
+    @app.get("/api/images/{image_id}/surfaces", response_model=SurfacesOut)
+    def surfaces(image_id: str) -> SurfacesOut:
+        store.get(image_id)
+        found = _surfaces(store, image_id)
+        if found is None:
+            a = store.load_analysis(image_id)
+            size = a["analysis_size"] if a else {"width": 0, "height": 0}
+            return SurfacesOut(available=False, width=size["width"], height=size["height"],
+                               note="no depth model ran, so surfaces are picked by clicking")
+        labels, info = found
+        buf = io.BytesIO()
+        Image.fromarray(labels).save(buf, format="PNG", optimize=True)
+        return SurfacesOut(available=True, width=labels.shape[1], height=labels.shape[0],
+                           labels_png=base64.b64encode(buf.getvalue()).decode(),
+                           surfaces=[SurfaceOut(**{k: v for k, v in sfc.items()}) for sfc in info["surfaces"]])
+
+    @app.post("/api/images/{image_id}/selection", response_model=MaskOut)
+    def selection(image_id: str, req: SelectionRequest) -> MaskOut:
+        """Union of the chosen surfaces, edges snapped to the photo; then each click in order adds
+        (label 1) or removes (label 0) the surface under it, or, off the surfaces or inside one
+        already chosen, the object the segmenter finds there."""
+        img = store.get(image_id)
+        found = _surfaces(store, image_id)
+        if found is None:
+            raise HTTPException(409, "surfaces need a depth model; use /segment")
+        labels, info = found
+        known = {sfc["id"] for sfc in info["surfaces"]}
+        if any(i not in known for i in req.surface_ids):
+            raise HTTPException(422, "unknown surface id")
+        rgb = store.load_rgb(image_id)
+        ids = list(dict.fromkeys(req.surface_ids))
+        mask = refine_mask(labels, ids, rgb) if ids else np.zeros((img.height, img.width), bool)
+        for p in req.points:
+            if not (0 <= p.x < img.width and 0 <= p.y < img.height):
+                raise HTTPException(422, "point outside the image")
+            lab = _label_at(labels, p.x, p.y, img.width, img.height)
+            if lab and lab not in ids:
+                part = refine_mask(labels, [lab], rgb)
+            else:
+                # Inside a chosen surface (a poster, a window frame) or off every surface: ask the
+                # segmenter for the object there, boxed in so it can't return the whole building.
+                r = 0.08 * max(img.width, img.height)
+                box = (max(0.0, p.x - r), max(0.0, p.y - r), min(img.width - 1.0, p.x + r), min(img.height - 1.0, p.y + r))
+                part = models.segmenter().segment(image_id, rgb, Prompt(points=[(p.x, p.y)], labels=[1], box=box)).mask.astype(bool)
+            mask = (mask | part) if p.label == 1 else (mask & ~part)
+        return _mask_out(SegmentResult(mask=mask, score=1.0, source="surfaces"))
 
     @app.post("/api/images/{image_id}/propose", response_model=list[MaskOut])
     def propose(image_id: str, req: ProposeRequest) -> list[MaskOut]:

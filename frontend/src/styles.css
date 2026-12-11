@@ -55,3 +55,5 @@ dd { margin: 0; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; margin-top: 10px; }
 input.text { width: 100%; font: inherit; font-size: 15px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
 .handle { fill: #fff; stroke: #2878ff; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.viewer canvas.surfaces { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+select { font: inherit; background: #fff; color: inherit; border: 1px solid #c9ced6; border-radius: 6px; padding: 3px 6px; }

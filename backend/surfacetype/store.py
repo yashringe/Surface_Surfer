@@ -62,7 +62,7 @@ class ImageStore:
         return d
 
     def layer_path(self, image_id: str, name: str, ext: str) -> Path:
-        if not _LAYER_RE.match(name) or ext not in ("npy", "png"):
+        if not _LAYER_RE.match(name) or ext not in ("npy", "png", "json"):
             raise StoreError("invalid layer name")
         return self._existing_dir(image_id) / "layers" / f"{name}.{ext}"
 
@@ -110,6 +110,13 @@ class ImageStore:
 
     def save_preview(self, image_id: str, name: str, rgb_or_gray: np.ndarray) -> None:
         Image.fromarray(rgb_or_gray).save(self.layer_path(image_id, name, "png"))
+
+    def save_json(self, image_id: str, name: str, obj: Any) -> None:
+        self.layer_path(image_id, name, "json").write_text(json.dumps(obj))
+
+    def load_json(self, image_id: str, name: str) -> Any | None:
+        p = self.layer_path(image_id, name, "json")
+        return json.loads(p.read_text()) if p.exists() else None
 
     # ---- analysis summary ------------------------------------------------
     def save_analysis(self, image_id: str, summary: dict[str, Any]) -> None:

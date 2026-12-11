@@ -89,6 +89,17 @@ export const api = {
     }).then((r) => json<MaskResult[]>(r));
   },
 
+  surfaces: (id: string) => fetch(`/api/images/${id}/surfaces`).then((r) => json<Surfaces>(r)),
+
+  /** The chosen surfaces, edges snapped to the photo, then each click adds (1) or cuts out (0). */
+  selection(id: string, surfaceIds: number[], points: ClickPoint[]): Promise<MaskResult> {
+    return fetch(`/api/images/${id}/selection`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ surface_ids: surfaceIds, points }),
+    }).then((r) => json<MaskResult>(r));
+  },
+
   imageUrl: (id: string) => `/api/images/${id}/image.png`,
   layerUrl: (id: string, name: string) => `/api/images/${id}/layers/${name}.png`,
 };
@@ -116,8 +127,36 @@ export async function tintMask(maskPngB64: string, rgba: [number, number, number
   return c.toDataURL("image/png");
 }
 
+export interface SurfaceInfo {
+  id: number;
+  kind: "flat" | "curved";
+  area_frac: number;
+  normal: [number, number, number];
+  centroid: [number, number]; // full-image pixels
+  bbox: [number, number, number, number];
+  depth: number;
+  flatness: number;
+}
+
+export interface Surfaces {
+  available: boolean;
+  note: string | null;
+  width: number; // label map size
+  height: number;
+  labels_png: string | null; // pixel value = surface id
+  surfaces: SurfaceInfo[];
+}
+
+export interface UvGrid {
+  width: number;
+  height: number;
+  data: string; // base64 little-endian float32 (u, v) pairs, row-major
+}
+
+export type SurfaceShape = "auto" | "flat" | "curved";
+
 export interface Anchor {
-  kind: "plane";
+  kind: "plane" | "curved";
   quad: [number, number][];
   size: [number, number];
   homography: number[]; // row-major, surface (u, v) -> image (x, y)
@@ -127,6 +166,7 @@ export interface Anchor {
   appearance: { surface_albedo: number; illuminant: [number, number, number] };
   notes: string[];
   visible_png: string; // where ink may appear
+  uv_grid?: UvGrid | null; // curved surfaces: (u, v) for every pixel, on a coarse grid
 }
 
 export function createAnchor(
@@ -134,11 +174,12 @@ export function createAnchor(
   maskPngB64: string,
   quad?: [number, number][],
   seed?: [number, number],
+  shape: SurfaceShape = "auto",
 ): Promise<Anchor> {
   return fetch(`/api/images/${id}/anchors`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     // seed: a point on the wanted face, so the server keeps that face only.
-    body: JSON.stringify({ mask_png: maskPngB64, quad: quad ?? null, seed: seed ?? null }),
+    body: JSON.stringify({ mask_png: maskPngB64, quad: quad ?? null, seed: seed ?? null, shape }),
   }).then((r) => json<Anchor>(r));
 }

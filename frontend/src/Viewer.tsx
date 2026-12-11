@@ -12,6 +12,8 @@ interface Props {
   onClick?: (p: ClickPoint) => void;
   /** Write mode: called on press and while dragging, in image pixels. Replaces onClick. */
   onDrag?: (x: number, y: number, phase: "down" | "move" | "up") => void;
+  /** Pointer position over the photo in image pixels, or null when it leaves. */
+  onHover?: (p: { x: number; y: number } | null) => void;
   outline?: [number, number][] | null;
   handles?: boolean; // draw draggable corner handles on the outline
   children?: ReactNode;
@@ -19,7 +21,7 @@ interface Props {
 
 /** Shows the photo with stacked overlays and turns clicks into full-resolution pixel
  * coordinates. Left click includes, right click or Shift+click excludes. */
-export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, maskUrl, clicks, onClick, onDrag, outline, handles, children }: Props) {
+export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, maskUrl, clicks, onClick, onDrag, onHover, outline, handles, children }: Props) {
   const dragging = useRef(false);
   // Fit the photo inside the stage without distorting it.
   const host = useRef<HTMLDivElement>(null);
@@ -65,7 +67,14 @@ export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, ma
       style={{ width: box.w, height: box.h }}
       onClick={(e) => toImage(e, e.shiftKey ? 0 : 1)}
       onPointerDown={(e) => drag(e, "down")}
-      onPointerMove={(e) => drag(e, "move")}
+      onPointerMove={(e) => {
+        drag(e, "move");
+        if (onHover) {
+          const [x, y] = xy(e);
+          onHover({ x, y });
+        }
+      }}
+      onPointerLeave={() => onHover?.(null)}
       onPointerUp={(e) => drag(e, "up")}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -74,8 +83,8 @@ export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, ma
     >
       <img src={imageUrl} alt="Uploaded photo" draggable={false} />
       {overlayUrl && <img src={overlayUrl} alt="" style={{ opacity: overlayOpacity }} draggable={false} />}
-      {children}
       {maskUrl && <img src={maskUrl} alt="" draggable={false} />}
+      {children}
       <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none">
         {outline && <polygon points={outline.map((p) => p.join(",")).join(" ")} className="outline" />}
         {outline &&

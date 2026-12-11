@@ -5,18 +5,26 @@ perspective, keeps its texture and lighting, and stays behind whatever stands in
 
 Architecture and plan: see the "SurfaceType: architecture and MVP plan" doc.
 
-## Status: milestone 2 (select a surface and write on it)
+## Status: milestone 3 (every surface found, flat and curved writing, drawing)
 
 - Upload any photo; the service analyses it once and caches the result.
-- Click a surface, press "Write on this surface", and type. The text is laid out in the
-  surface's own coordinates and rendered live (WebGL) in perspective, lit by the surface's
-  own light, with its texture showing through the paint, and only where the surface is
-  visible. Drag the text to move it; drag a white corner to fix the surface outline.
+- With a depth model, every visible surface is found and outlined: each side of a building,
+  a roof, the ground, a tree in front, a curtain. Point at one to see what it is (flat or
+  curved, which way it faces, how far). Click to select it, Shift+click to add or remove
+  another, right click to cut something out (a window, a sign). Then "Finalise surface and
+  write".
+- Flat surfaces get their perspective from their own lines (brick courses, roof and ground
+  edges) and their size in metres from depth. Curved surfaces (cloth, awnings, columns) get
+  coordinates that run over their folds, so writing wraps round them.
+- Write text, or switch to Draw and scribble with the mouse or a pen: both are laid out in
+  the surface's own coordinates and rendered live (WebGL), lit by the surface's light, with
+  its texture showing through, and only where the surface is visible. Drag the text to move
+  it; on flat surfaces, drag a white corner to fix the outline.
 - "Export PNG" saves the full-resolution result.
 - Debug overlays: depth, normals, geometry confidence, albedo, shading, line segments
   coloured by vanishing point.
-- Select a surface by clicking (left click includes, right click or Shift+click excludes).
-- "Find wall" selects walls automatically when SAM 3 is installed.
+- Without a depth model, select by clicking (left click includes, right click or
+  Shift+click excludes); "Find wall" works when SAM 3 is installed.
 
 Every learned model has a classical fallback, so the app runs on any laptop:
 
