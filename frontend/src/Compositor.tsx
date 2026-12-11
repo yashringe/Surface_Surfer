@@ -25,24 +25,32 @@ export interface CompositorHandle {
   exportPng(): Promise<Blob>;
 }
 
-interface Props {
-  photo: HTMLImageElement;
+/** Everything written on one surface. Finished surfaces keep theirs while the next is edited. */
+export interface SurfaceEdit {
+  id: number;
   mask: HTMLImageElement; // white = visible surface
   anchor: Anchor;
   layers: TextLayer[];
-  strokes?: Stroke[];
-  uv?: UvField | null; // curved surface: per-pixel coordinates instead of the homography
+  strokes: Stroke[];
+  uv: UvField | null; // curved surface: per-pixel coordinates instead of the homography
+}
+
+interface Props {
+  photo: HTMLImageElement;
+  edits: SurfaceEdit[]; // painted in order, later ones over earlier ones
 }
 
 // Paint model, mirrored from backend/surfacetype/render.py:
 //   E = luminance / surface_albedo          (light reaching each pixel, carries texture)
 //   painted = paint_colour * illuminant * E
-// Pixels without ink are copied unchanged.
+// Light is always read from the original photo, so paint over paint still shows the wall's
+// texture and shading. Pixels without ink are copied unchanged from the previous pass.
 const FRAG = `#version 300 es
 precision highp float;
-uniform sampler2D uPhoto, uMask, uInk;
+uniform sampler2D uPhoto, uBase, uMask, uInk;
 uniform highp sampler2D uUv; // curved: (u, v) per grid cell, RG32F, read with texelFetch
 uniform int uCurved;
+uniform int uBaseFlip;       // 1 when the base is an earlier pass (stored bottom-up)
 uniform vec2 uUvSize;        // grid size
 uniform mat3 uHinv;          // image pixel -> surface (u, v)
 uniform vec2 uImgSize, uSurfSize;
@@ -57,6 +65,7 @@ void main() {
   vec2 xy = vec2(gl_FragCoord.x, uImgSize.y - gl_FragCoord.y);
   vec2 st = xy / uImgSize;
   vec4 photo = texture(uPhoto, st);
+  vec4 base = texture(uBase, uBaseFlip == 1 ? vec2(st.x, 1.0 - st.y) : st);
   vec3 p = uHinv * vec3(xy, 1.0);
   vec2 uv = p.xy / p.z / uSurfSize;
   if (uCurved == 1) {
@@ -72,20 +81,20 @@ void main() {
   vec4 ink = texture(uInk, uv);   // rgb = paint colour (premultiplied), a = coverage * opacity
   float inside = step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0) * step(0.0, p.z);
   float a = ink.a * inside * texture(uMask, st).r;
-  if (a <= 1e-4) { outColor = photo; return; }
+  if (a <= 1e-4) { outColor = vec4(base.rgb, 1.0); return; }
   vec3 lin = toLin(photo.rgb);
   float E = clamp(dot(lin, vec3(0.2126, 0.7152, 0.0722)) / uAlbedo, 0.0, 1.5);
   vec3 paint = toLin(ink.rgb / max(ink.a, 1e-4));
   vec3 painted = paint * uIllum * E;
-  outColor = vec4(toSrgb(mix(lin, painted, a)), 1.0);
+  outColor = vec4(toSrgb(mix(toLin(base.rgb), painted, a)), 1.0);
 }`;
 
 const VERT = `#version 300 es
 in vec2 pos;
 void main() { gl_Position = vec4(pos, 0.0, 1.0); }`;
 
-/** Renders the photo with text painted onto the anchored surface, at full image resolution. */
-export const Compositor = forwardRef<CompositorHandle, Props>(function Compositor({ photo, mask, anchor, layers, strokes = [], uv = null }, ref) {
+/** Renders the photo with every surface's writing painted on, at full image resolution. */
+export const Compositor = forwardRef<CompositorHandle, Props>(function Compositor({ photo, edits }, ref) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const gl = useRef<GL | null>(null);
   const inkCanvas = useRef<HTMLCanvasElement>(document.createElement("canvas"));
@@ -104,47 +113,41 @@ export const Compositor = forwardRef<CompositorHandle, Props>(function Composito
     const loc = ctx.getAttribLocation(prog, "pos");
     ctx.enableVertexAttribArray(loc);
     ctx.vertexAttribPointer(loc, 2, ctx.FLOAT, false, 0, 0);
-    gl.current = { ctx, prog, tex: { photo: texture(ctx, photo, false) } };
+    // Two offscreen targets: each surface's pass reads the previous result and writes the other.
+    const targets = [0, 1].map(() => renderTarget(ctx, c.width, c.height));
+    const blank = floatTexture(ctx, { width: 1, height: 1, data: new Float32Array(2) });
+    gl.current = { ctx, prog, photo: texture(ctx, photo, false), blank, targets, cache: new Map() };
     return () => {
       // Free GPU memory but keep the context: React may mount this effect twice (StrictMode),
       // and a canvas hands back the same, now unusable, context after loseContext().
-      Object.values(gl.current?.tex ?? {}).forEach((t) => ctx.deleteTexture(t));
+      const g = gl.current;
+      if (g) {
+        g.cache.forEach((e) => freeEdit(ctx, e));
+        ctx.deleteTexture(g.photo);
+        ctx.deleteTexture(g.blank);
+        g.targets.forEach((t) => {
+          ctx.deleteFramebuffer(t.fb);
+          ctx.deleteTexture(t.tex);
+        });
+      }
       ctx.deleteProgram(prog);
       ctx.deleteBuffer(buf);
       gl.current = null;
     };
   }, [photo]);
 
+  // Redraw whenever any surface's writing changes; only changed surfaces are re-uploaded.
   useEffect(() => {
     const g = gl.current;
     if (!g) return;
-    if (g.tex.mask) g.ctx.deleteTexture(g.tex.mask);
-    g.tex.mask = texture(g.ctx, mask, false);
-  }, [mask, photo]);
-
-  // Curved surfaces: upload the coordinate grid.
-  useEffect(() => {
-    const g = gl.current;
-    if (!g) return;
-    if (g.tex.uv) g.ctx.deleteTexture(g.tex.uv);
-    g.tex.uv = uv ? floatTexture(g.ctx, uv) : floatTexture(g.ctx, { width: 1, height: 1, data: new Float32Array(2) });
-    g.uv = uv;
-  }, [uv, photo]);
-
-  // Redraw whenever the text, the drawing or the surface changes.
-  useEffect(() => {
-    const g = gl.current;
-    if (!g || !g.tex.mask || !g.tex.uv) return;
-    const ink = drawInk(inkCanvas.current, anchor, layers, strokes);
-    if (g.tex.ink) g.ctx.deleteTexture(g.tex.ink);
-    g.tex.ink = texture(g.ctx, ink, true);
-    render(g, anchor);
-  }, [anchor, layers, strokes, mask, photo, uv]);
+    sync(g, edits, inkCanvas.current);
+    render(g, edits);
+  }, [edits, photo]);
 
   useImperativeHandle(ref, () => ({
     exportPng: () =>
       new Promise<Blob>((resolve, reject) => {
-        if (gl.current) render(gl.current, anchor);
+        if (gl.current) render(gl.current, edits);
         canvas.current!.toBlob((b) => (b ? resolve(b) : reject(new Error("export failed"))), "image/png");
       }),
   }));
@@ -152,32 +155,132 @@ export const Compositor = forwardRef<CompositorHandle, Props>(function Composito
   return <canvas ref={canvas} className="compositor" />;
 });
 
+interface EditTextures {
+  mask: HTMLImageElement;
+  maskTex: WebGLTexture;
+  uv: UvField | null;
+  uvTex: WebGLTexture | null;
+  inkKey: [TextLayer[], Stroke[], number, number];
+  inkTex: WebGLTexture;
+}
+
 interface GL {
   ctx: WebGL2RenderingContext;
   prog: WebGLProgram;
-  tex: Record<string, WebGLTexture>;
-  uv?: UvField | null;
+  photo: WebGLTexture;
+  blank: WebGLTexture;
+  targets: { fb: WebGLFramebuffer; tex: WebGLTexture }[];
+  cache: Map<number, EditTextures>;
 }
 
-function render(g: GL, anchor: Anchor) {
-  const { ctx, prog, tex } = g;
+function freeEdit(ctx: WebGL2RenderingContext, e: EditTextures) {
+  ctx.deleteTexture(e.maskTex);
+  ctx.deleteTexture(e.inkTex);
+  if (e.uvTex) ctx.deleteTexture(e.uvTex);
+}
+
+/** Bring the GPU copies of every surface up to date, re-uploading only what changed. */
+function sync(g: GL, edits: SurfaceEdit[], ink: HTMLCanvasElement) {
+  const { ctx, cache } = g;
+  const live = new Set(edits.map((e) => e.id));
+  for (const [id, e] of cache) {
+    if (!live.has(id)) {
+      freeEdit(ctx, e);
+      cache.delete(id);
+    }
+  }
+  for (const e of edits) {
+    let c = cache.get(e.id);
+    const inkKey: EditTextures["inkKey"] = [e.layers, e.strokes, e.anchor.size[0], e.anchor.size[1]];
+    if (!c) {
+      c = {
+        mask: e.mask,
+        maskTex: texture(ctx, e.mask, false),
+        uv: e.uv,
+        uvTex: e.uv ? floatTexture(ctx, e.uv) : null,
+        inkKey,
+        inkTex: texture(ctx, drawInk(ink, e.anchor, e.layers, e.strokes), true),
+      };
+      cache.set(e.id, c);
+      continue;
+    }
+    if (c.mask !== e.mask) {
+      ctx.deleteTexture(c.maskTex);
+      c.maskTex = texture(ctx, e.mask, false);
+      c.mask = e.mask;
+    }
+    if (c.uv !== e.uv) {
+      if (c.uvTex) ctx.deleteTexture(c.uvTex);
+      c.uvTex = e.uv ? floatTexture(ctx, e.uv) : null;
+      c.uv = e.uv;
+    }
+    if (inkKey.some((k, i) => k !== c!.inkKey[i])) {
+      ctx.deleteTexture(c.inkTex);
+      c.inkTex = texture(ctx, drawInk(ink, e.anchor, e.layers, e.strokes), true);
+      c.inkKey = inkKey;
+    }
+  }
+}
+
+function render(g: GL, edits: SurfaceEdit[]) {
+  const { ctx, prog } = g;
   const w = ctx.canvas.width, h = ctx.canvas.height;
   ctx.viewport(0, 0, w, h);
   ctx.useProgram(prog);
   const u = (n: string) => ctx.getUniformLocation(prog, n);
-  ["photo", "mask", "ink", "uv"].forEach((name, i) => {
-    ctx.activeTexture(ctx.TEXTURE0 + i);
-    ctx.bindTexture(ctx.TEXTURE_2D, tex[name]);
-    ctx.uniform1i(u(`u${name[0].toUpperCase()}${name.slice(1)}`), i);
-  });
-  ctx.uniformMatrix3fv(u("uHinv"), false, toColumnMajor(invert3(anchor.homography)));
-  ctx.uniform1i(u("uCurved"), g.uv ? 1 : 0);
-  ctx.uniform2f(u("uUvSize"), g.uv?.width ?? 1, g.uv?.height ?? 1);
+  const bind = (unit: number, name: string, t: WebGLTexture) => {
+    ctx.activeTexture(ctx.TEXTURE0 + unit);
+    ctx.bindTexture(ctx.TEXTURE_2D, t);
+    ctx.uniform1i(u(name), unit);
+  };
   ctx.uniform2f(u("uImgSize"), w, h);
-  ctx.uniform2f(u("uSurfSize"), anchor.size[0], anchor.size[1]);
-  ctx.uniform3fv(u("uIllum"), anchor.appearance.illuminant);
-  ctx.uniform1f(u("uAlbedo"), anchor.appearance.surface_albedo);
-  ctx.drawArrays(ctx.TRIANGLES, 0, 3);
+  bind(0, "uPhoto", g.photo);
+  if (edits.length === 0) {
+    // Nothing written yet: a pass with no ink copies the photo.
+    bind(1, "uBase", g.photo);
+    ctx.uniform1i(u("uBaseFlip"), 0);
+    bind(2, "uMask", g.photo);
+    bind(3, "uInk", g.blank);
+    bind(4, "uUv", g.blank);
+    ctx.uniform1i(u("uCurved"), 0);
+    ctx.uniformMatrix3fv(u("uHinv"), false, [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    ctx.uniform2f(u("uSurfSize"), 1e-6, 1e-6); // every pixel falls outside the surface
+    ctx.bindFramebuffer(ctx.FRAMEBUFFER, null);
+    ctx.drawArrays(ctx.TRIANGLES, 0, 3);
+    return;
+  }
+  edits.forEach((e, i) => {
+    const c = g.cache.get(e.id)!;
+    const last = i === edits.length - 1;
+    bind(1, "uBase", i === 0 ? g.photo : g.targets[(i - 1) % 2].tex);
+    ctx.uniform1i(u("uBaseFlip"), i === 0 ? 0 : 1);
+    bind(2, "uMask", c.maskTex);
+    bind(3, "uInk", c.inkTex);
+    bind(4, "uUv", c.uvTex ?? g.blank);
+    ctx.uniform1i(u("uCurved"), c.uvTex ? 1 : 0);
+    ctx.uniform2f(u("uUvSize"), e.uv?.width ?? 1, e.uv?.height ?? 1);
+    ctx.uniformMatrix3fv(u("uHinv"), false, toColumnMajor(invert3(e.anchor.homography)));
+    ctx.uniform2f(u("uSurfSize"), e.anchor.size[0], e.anchor.size[1]);
+    ctx.uniform3fv(u("uIllum"), e.anchor.appearance.illuminant);
+    ctx.uniform1f(u("uAlbedo"), e.anchor.appearance.surface_albedo);
+    ctx.bindFramebuffer(ctx.FRAMEBUFFER, last ? null : g.targets[i % 2].fb);
+    ctx.drawArrays(ctx.TRIANGLES, 0, 3);
+  });
+  ctx.bindFramebuffer(ctx.FRAMEBUFFER, null);
+}
+
+function renderTarget(ctx: WebGL2RenderingContext, w: number, h: number) {
+  const tex = ctx.createTexture()!;
+  ctx.bindTexture(ctx.TEXTURE_2D, tex);
+  ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA8, w, h, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, null);
+  for (const p of [ctx.TEXTURE_MIN_FILTER, ctx.TEXTURE_MAG_FILTER]) ctx.texParameteri(ctx.TEXTURE_2D, p, ctx.NEAREST);
+  ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
+  ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
+  const fb = ctx.createFramebuffer()!;
+  ctx.bindFramebuffer(ctx.FRAMEBUFFER, fb);
+  ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, tex, 0);
+  ctx.bindFramebuffer(ctx.FRAMEBUFFER, null);
+  return { fb, tex };
 }
 
 /** Lays text and drawing out on a surface-space canvas: (u, v) maps linearly to canvas pixels. */

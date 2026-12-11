@@ -17,11 +17,13 @@ interface Props {
   outline?: [number, number][] | null;
   handles?: boolean; // draw draggable corner handles on the outline
   children?: ReactNode;
+  /** Drawn right over the photo, under the overlays and the selection (the finished writing). */
+  base?: ReactNode;
 }
 
 /** Shows the photo with stacked overlays and turns clicks into full-resolution pixel
  * coordinates. Left click includes, right click or Shift+click excludes. */
-export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, maskUrl, clicks, onClick, onDrag, onHover, outline, handles, children }: Props) {
+export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, maskUrl, clicks, onClick, onDrag, onHover, outline, handles, children, base }: Props) {
   const dragging = useRef(false);
   // Fit the photo inside the stage without distorting it.
   const host = useRef<HTMLDivElement>(null);
@@ -82,6 +84,7 @@ export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, ma
       }}
     >
       <img src={imageUrl} alt="Uploaded photo" draggable={false} />
+      {base}
       {overlayUrl && <img src={overlayUrl} alt="" style={{ opacity: overlayOpacity }} draggable={false} />}
       {maskUrl && <img src={maskUrl} alt="" draggable={false} />}
       {children}

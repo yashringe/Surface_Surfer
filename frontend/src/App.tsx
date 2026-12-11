@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, createAnchor, tintMask, type Anchor, type Analysis, type ClickPoint, type ImageMeta, type MaskResult, type SurfaceShape, type Surfaces } from "./api";
-import { Compositor, type CompositorHandle, type Stroke, type TextLayer } from "./Compositor";
+import { Compositor, type CompositorHandle, type Stroke, type SurfaceEdit, type TextLayer } from "./Compositor";
 import { apply3, invert3, rectToQuad } from "./geometry";
 import { decodeLabels, decodeUv, drawSurfaces, labelAt, uvAt, type LabelMap, type UvField } from "./surfaces";
 import { Viewer } from "./Viewer";
@@ -19,6 +19,23 @@ const MASK_TINT: [number, number, number, number] = [40, 140, 255, 110];
 
 type Phase = "idle" | "uploading" | "analysing" | "finding" | "ready" | "error";
 
+/** The surface being written on now. `selection` is kept so dragging a corner can refit it. */
+interface ActiveEdit extends SurfaceEdit {
+  selection: MaskResult;
+}
+
+/** What Undo and Redo step through: the finished surfaces and the one being written on. */
+interface Doc {
+  done: SurfaceEdit[];
+  active: ActiveEdit | null;
+}
+
+const EMPTY_DOC: Doc = { done: [], active: null };
+let nextEditId = 1;
+
+/** Whether a surface has anything on it worth keeping. */
+const hasInk = (e: SurfaceEdit) => e.strokes.length > 0 || e.layers.some((l) => l.text.trim() !== "");
+
 export function App() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState<string | null>(null);
@@ -32,16 +49,97 @@ export function App() {
   const [maskUrl, setMaskUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const requestSeq = useRef(0);
-  // Writing.
-  const [anchor, setAnchor] = useState<Anchor | null>(null);
+  // Writing: every finished surface keeps its writing; Undo and Redo step through `doc`.
+  const [doc, setDoc] = useState<Doc>(EMPTY_DOC);
+  const docRef = useRef<Doc>(EMPTY_DOC);
+  const past = useRef<Doc[]>([]);
+  const future = useRef<Doc[]>([]);
+  const lastStep = useRef<{ kind: string; at: number }>({ kind: "", at: 0 });
+  const [, setHistoryTick] = useState(0); // re-render when the Undo and Redo buttons change state
   const [photoEl, setPhotoEl] = useState<HTMLImageElement | null>(null);
-  const [maskEl, setMaskEl] = useState<HTMLImageElement | null>(null);
-  const [layer, setLayer] = useState<TextLayer | null>(null);
-  const [strokes, setStrokes] = useState<Stroke[]>([]);
   const [tool, setTool] = useState<"text" | "draw">("text");
   const [brush, setBrush] = useState({ colour: "#f5f5f2", width: 0.02, opacity: 0.95 }); // width: share of surface height
-  const [uvField, setUvField] = useState<UvField | null>(null);
   const compositor = useRef<CompositorHandle>(null);
+  const active = doc.active;
+  const anchor: Anchor | null = active?.anchor ?? null;
+  const layer: TextLayer | null = active?.layers[0] ?? null;
+  const strokes: Stroke[] = active?.strokes ?? [];
+  const uvField: UvField | null = active?.uv ?? null;
+  const edits = useMemo(() => (doc.active ? [...doc.done, doc.active] : doc.done), [doc]);
+
+  /** Change the document. With `step`, the change can be undone: the state before it is saved,
+   *  except that repeats of the same kind of step within a second (typing, dragging a slider)
+   *  are undone together, like in Paint. Without `step` it is a live update inside a step. */
+  const change = (next: Doc | ((d: Doc) => Doc), step?: string) => {
+    const before = docRef.current;
+    const after = typeof next === "function" ? next(before) : next;
+    if (after === before) return;
+    if (step) {
+      const now = Date.now();
+      const merge = step === lastStep.current.kind && now - lastStep.current.at < 1000 && !step.startsWith("!");
+      if (!merge) {
+        past.current = [...past.current.slice(-99), before];
+        future.current = [];
+      }
+      lastStep.current = { kind: step, at: now };
+      setHistoryTick((n) => n + 1);
+    }
+    docRef.current = after;
+    setDoc(after);
+  };
+  const changeActive = (f: (a: ActiveEdit) => ActiveEdit, step?: string) =>
+    change((d) => (d.active ? { ...d, active: f(d.active) } : d), step);
+  const setLayer = (f: (l: TextLayer) => TextLayer, step?: string) =>
+    changeActive((a) => ({ ...a, layers: [f(a.layers[0])] }), step);
+  const setStrokes = (f: (s: Stroke[]) => Stroke[], step?: string) => changeActive((a) => ({ ...a, strokes: f(a.strokes) }), step);
+  const undo = () => {
+    const prev = past.current.pop();
+    if (!prev) return;
+    future.current.push(docRef.current);
+    lastStep.current = { kind: "", at: 0 };
+    docRef.current = prev;
+    setDoc(prev);
+    setHistoryTick((n) => n + 1);
+  };
+  const redo = () => {
+    const next = future.current.pop();
+    if (!next) return;
+    past.current.push(docRef.current);
+    lastStep.current = { kind: "", at: 0 };
+    docRef.current = next;
+    setDoc(next);
+    setHistoryTick((n) => n + 1);
+  };
+  const resetDoc = () => {
+    past.current = [];
+    future.current = [];
+    docRef.current = EMPTY_DOC;
+    setDoc(EMPTY_DOC);
+  };
+  /** Finish the surface being written on: its writing stays, and you pick the next surface. */
+  const finishSurface = () =>
+    change((d) => {
+      if (!d.active) return d;
+      const { selection: _s, ...kept } = d.active;
+      return { done: hasInk(kept) ? [...d.done, kept] : d.done, active: null };
+    }, "!finish");
+  // Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes (the text box keeps its own undo while typing).
+  const undoRef = useRef({ undo, redo });
+  undoRef.current = { undo, redo };
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && (el as HTMLInputElement).type === "text"))) return;
+      const k = e.key.toLowerCase();
+      if (k === "z" && !e.shiftKey) undoRef.current.undo();
+      else if (k === "y" || (k === "z" && e.shiftKey)) undoRef.current.redo();
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", on);
+    return () => window.removeEventListener("keydown", on);
+  }, []);
   // Surfaces found by the depth model; a selection is a set of them plus add/cut-out clicks.
   const [surfaces, setSurfaces] = useState<Surfaces | null>(null);
   const [labels, setLabels] = useState<LabelMap | null>(null);
@@ -73,23 +171,25 @@ export function App() {
       // them as one curved surface so the writing runs across all of them.
       const effective: SurfaceShape = shape === "auto" && useSurfaces && chosen.length > 1 ? "curved" : shape;
       const a = await createAnchor(image.id, mask.mask_png, undefined, seed, effective);
-      const [p, m] = await Promise.all([loadImage(api.imageUrl(image.id)), loadImage(`data:image/png;base64,${a.visible_png}`)]);
+      const [p, m] = await Promise.all([photoEl ?? loadImage(api.imageUrl(image.id)), loadImage(`data:image/png;base64,${a.visible_png}`)]);
       setPhotoEl(p);
-      setMaskEl(m);
-      setUvField(a.uv_grid ? decodeUv(a.uv_grid) : null);
-      setStrokes([]);
-      setAnchor(a);
-      setLayer(
-        (l) =>
-          l ?? {
-            text: "SAM",
-            center: [a.size[0] / 2, a.size[1] / 2],
-            capHeight: Math.min(0.3 * a.size[1], 0.12 * a.size[0]),
-            colour: "#f5f5f2",
-            opacity: 0.96,
-            fontFamily: FONT_FAMILY,
-            fontWeight: 700,
-          },
+      // A new surface starts with the style (and text) last used, centred and sized to fit it.
+      const prev = docRef.current.done.at(-1)?.layers[0];
+      const text: TextLayer = {
+        text: prev?.text ?? "SAM",
+        center: [a.size[0] / 2, a.size[1] / 2],
+        capHeight: Math.min(0.3 * a.size[1], 0.12 * a.size[0]),
+        colour: prev?.colour ?? "#f5f5f2",
+        opacity: prev?.opacity ?? 0.96,
+        fontFamily: prev?.fontFamily ?? FONT_FAMILY,
+        fontWeight: prev?.fontWeight ?? 700,
+      };
+      change(
+        (d) => ({
+          ...d,
+          active: { id: nextEditId++, mask: m, anchor: a, layers: [text], strokes: [], uv: a.uv_grid ? decodeUv(a.uv_grid) : null, selection: mask },
+        }),
+        "!start",
       );
     } catch (e) {
       setError(String(e));
@@ -112,13 +212,13 @@ export function App() {
     const target = dragTarget.current;
     if (target === "text") {
       const [u, v] = toSurface(x, y);
-      setLayer((l) => (l ? { ...l, center: [u, v] } : l));
+      setLayer((l) => ({ ...l, center: [u, v] }), phase === "down" ? "!move text" : undefined);
       return;
     }
     if (target === "draw") {
       const p = toSurface(x, y);
       if (phase === "down") {
-        setStrokes((ss) => [...ss, { points: [p], colour: brush.colour, opacity: brush.opacity, width: brush.width * anchor.size[1] }]);
+        setStrokes((ss) => [...ss, { points: [p], colour: brush.colour, opacity: brush.opacity, width: brush.width * anchor.size[1] }], "!stroke");
       } else if (phase === "move") {
         setStrokes((ss) => {
           if (ss.length === 0) return ss;
@@ -134,16 +234,25 @@ export function App() {
     const quad = anchor.quad.map((q, i) => (i === target ? [x, y] : q)) as [number, number][];
     try {
       // Live preview with the current proportions; the server refines them on release.
-      setAnchor({ ...anchor, quad, homography: rectToQuad(anchor.size[0], anchor.size[1], quad) });
+      const homography = rectToQuad(anchor.size[0], anchor.size[1], quad);
+      changeActive((ae) => ({ ...ae, anchor: { ...ae.anchor, quad, homography } }), phase === "down" ? "!corner" : undefined);
     } catch {
       return; // corners crossed: ignore this position
     }
-    if (phase === "up" && mask) {
+    if (phase === "up" && active) {
       try {
-        const a = await createAnchor(image.id, mask.mask_png, quad);
-        setMaskEl(await loadImage(`data:image/png;base64,${a.visible_png}`));
-        setLayer((l) => (l ? { ...l, capHeight: (l.capHeight / anchor.size[1]) * a.size[1], center: [(l.center[0] / anchor.size[0]) * a.size[0], (l.center[1] / anchor.size[1]) * a.size[1]] } : l));
-        setAnchor(a);
+        const a = await createAnchor(image.id, active.selection.mask_png, quad);
+        const m = await loadImage(`data:image/png;base64,${a.visible_png}`);
+        const old = anchor.size;
+        // Keep the text and drawing where they were, in proportion to the refitted surface.
+        const sx = a.size[0] / old[0], sy = a.size[1] / old[1];
+        changeActive((ae) => ({
+          ...ae,
+          mask: m,
+          anchor: a,
+          layers: ae.layers.map((l) => ({ ...l, capHeight: l.capHeight * sy, center: [l.center[0] * sx, l.center[1] * sy] })),
+          strokes: ae.strokes.map((s) => ({ ...s, width: s.width * sy, points: s.points.map(([pu, pv]) => [pu * sx, pv * sy] as [number, number]) })),
+        }));
       } catch (e) {
         setError(String(e));
       }
@@ -172,9 +281,8 @@ export function App() {
     setMask(null);
     setMaskUrl(null);
     setOverlay("none");
-    setAnchor(null);
-    setLayer(null);
-    setStrokes([]);
+    resetDoc();
+    setPhotoEl(null);
     setSurfaces(null);
     setLabels(null);
     setChosen([]);
@@ -182,6 +290,7 @@ export function App() {
       setPhase("uploading");
       const meta = await api.upload(file);
       setImage(meta);
+      loadImage(api.imageUrl(meta.id)).then(setPhotoEl, () => undefined);
       setPhase("analysing");
       setAnalysis(await api.analyze(meta.id));
       setPhase("finding");
@@ -203,7 +312,7 @@ export function App() {
 
   const runSegment = async (next: ClickPoint[]) => {
     if (!image) return;
-    setAnchor(null);
+    if (docRef.current.active) finishSurface();
     setClicks(next);
     if (next.length === 0) return showMask(null);
     const seq = ++requestSeq.current;
@@ -222,7 +331,7 @@ export function App() {
   // the click when it is on no surface), right click cuts out what is under it.
   const updateSelection = async (ids: number[], pts: ClickPoint[]) => {
     if (!image) return;
-    setAnchor(null);
+    if (docRef.current.active) finishSurface();
     setChosen(ids);
     setClicks(pts);
     if (ids.length === 0 && !pts.some((p) => p.label === 1)) return showMask(null);
@@ -330,13 +439,11 @@ export function App() {
                   ? (p) => setHover(p ? labelAt(labels!, image.width, image.height, p.x, p.y) : 0)
                   : undefined
               }
+              base={photoEl && edits.length > 0 ? <Compositor ref={compositor} photo={photoEl} edits={edits} /> : null}
               outline={anchor?.kind === "plane" ? anchor.quad : null}
               handles={anchor?.kind === "plane"}
             >
               {useSurfaces && !anchor && <canvas ref={surfaceCanvas} className="surfaces" />}
-              {anchor && photoEl && maskEl && layer && (
-                <Compositor ref={compositor} photo={photoEl} mask={maskEl} anchor={anchor} layers={[layer]} strokes={strokes} uv={uvField} />
-              )}
             </Viewer>
           ) : (
             <DropZone onFile={onFile} />
@@ -352,6 +459,21 @@ export function App() {
             <p className="status">{statusText(phase, busy)}</p>
             {error && <p className="error">{error}</p>}
           </Panel>
+
+          {image && (edits.length > 0 || past.current.length > 0 || future.current.length > 0) && (
+            <Panel title="Your edits">
+              <p className="stat">
+                {doc.done.length === 0
+                  ? "Writing on the first surface."
+                  : `${doc.done.length} surface${doc.done.length === 1 ? "" : "s"} finished${active ? ", writing on one more" : ""}.`}
+              </p>
+              <div className="row">
+                <button onClick={undo} disabled={past.current.length === 0} title="Undo the last step (Ctrl+Z)">Undo</button>
+                <button onClick={redo} disabled={future.current.length === 0} title="Redo (Ctrl+Y)">Redo</button>
+                <button className="primary" onClick={exportPng} disabled={edits.length === 0}>Export PNG</button>
+              </div>
+            </Panel>
+          )}
 
           {analysis && (
             <>
@@ -434,15 +556,14 @@ export function App() {
                         <input type="range" min={0.003} max={0.1} step={0.001} value={brush.width} onChange={(e) => setBrush({ ...brush, width: +e.target.value })} />
                       </label>
                       <div className="row">
-                        <button onClick={() => setStrokes((ss) => ss.slice(0, -1))} disabled={strokes.length === 0}>Undo stroke</button>
-                        <button onClick={() => setStrokes([])} disabled={strokes.length === 0}>Clear drawing</button>
+                        <button onClick={() => setStrokes(() => [], "!clear")} disabled={strokes.length === 0}>Clear drawing</button>
                       </div>
                     </>
                   )}
                   <input
                     className="text"
                     value={layer.text}
-                    onChange={(e) => setLayer({ ...layer, text: e.target.value })}
+                    onChange={(e) => setLayer((l) => ({ ...l, text: e.target.value }), "type")}
                     placeholder="Type here"
                     autoFocus
                   />
@@ -454,18 +575,19 @@ export function App() {
                       max={0.9}
                       step={0.01}
                       value={layer.capHeight / anchor.size[1]}
-                      onChange={(e) => setLayer({ ...layer, capHeight: +e.target.value * anchor.size[1] })}
+                      onChange={(e) => setLayer((l) => ({ ...l, capHeight: +e.target.value * anchor.size[1] }), "size")}
                     />
                   </label>
                   <label className="slider">
                     paint
-                    <input type="color" value={layer.colour} onChange={(e) => setLayer({ ...layer, colour: e.target.value })} />
+                    <input type="color" value={layer.colour} onChange={(e) => setLayer((l) => ({ ...l, colour: e.target.value }), "colour")} />
                     opacity
-                    <input type="range" min={0.1} max={1} step={0.02} value={layer.opacity} onChange={(e) => setLayer({ ...layer, opacity: +e.target.value })} />
+                    <input type="range" min={0.1} max={1} step={0.02} value={layer.opacity} onChange={(e) => setLayer((l) => ({ ...l, opacity: +e.target.value }), "opacity")} />
                   </label>
                   <div className="row">
-                    <button className="primary" onClick={exportPng}>Export PNG</button>
-                    <button onClick={() => setAnchor(null)}>Back to selection</button>
+                    <button className="primary" onClick={finishSurface} title="This surface keeps its writing">
+                      Done, write on another surface
+                    </button>
                   </div>
                   <ul className="notes">
                     {anchor.kind === "plane" && <li>surface fit {anchor.fit_score.toFixed(2)} (1 = clean four-sided outline)</li>}
