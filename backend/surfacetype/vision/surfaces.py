@@ -34,7 +34,7 @@ def _unit(v: np.ndarray) -> np.ndarray:
 def segment_surfaces(points: np.ndarray, normals: np.ndarray, valid: np.ndarray,
                      max_side: int = 384, neighbour_deg: float = 9.0, plane_tol: float = 0.012,
                      min_area_frac: float = 0.004, curved_above: float = 0.015,
-                     max_surfaces: int = 60) -> tuple[np.ndarray, list[SurfaceInfo]]:
+                     curved_spread_deg: float = 12.0, max_surfaces: int = 60) -> tuple[np.ndarray, list[SurfaceInfo]]:
     """Label map (int32, 0 = no surface) at the resolution of the inputs, and one entry per
     surface, largest first. Work happens on a grid of at most `max_side` pixels."""
     from scipy.sparse import coo_matrix  # the depth-model extras install scipy
@@ -145,10 +145,13 @@ def segment_surfaces(points: np.ndarray, normals: np.ndarray, valid: np.ndarray,
             n_mean = -n_mean
         ys, xs = np.nonzero(m)
         flat = rms / max(depth, 1e-6)
+        # Draped cloth can lie almost in one plane overall (low RMS) yet be full of folds: the
+        # spread of its normals gives it away. A wall's normals agree to within a few degrees.
+        spread = float(np.percentile(np.degrees(np.arccos(np.clip(N[m] @ n_mean, -1, 1))), 75))
         infos.append(SurfaceInfo(
             id=label,
             area_frac=float(m.sum() / (h * w)),
-            kind="curved" if flat > curved_above else "flat",
+            kind="curved" if flat > curved_above or spread > curved_spread_deg else "flat",
             normal=tuple(float(v) for v in n_mean),
             centroid=(float(xs.mean() / s), float(ys.mean() / s)),
             bbox=(int(xs.min() / s), int(ys.min() / s), int((xs.max() + 1) / s), int((ys.max() + 1) / s)),

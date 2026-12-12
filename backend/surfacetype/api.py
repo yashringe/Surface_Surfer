@@ -196,7 +196,7 @@ def _trim_to_plane(store: ImageStore, image_id: str, mask: np.ndarray, seeds: li
     return trim.mask if trim is not None else None
 
 
-SURFACES_VERSION = 3  # bump when segmentation changes: cached results are recomputed
+SURFACES_VERSION = 4  # bump when segmentation changes: cached results are recomputed
 
 
 def _geometry(store: ImageStore, image_id: str):

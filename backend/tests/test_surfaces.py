@@ -189,3 +189,23 @@ def test_find_wall_and_ground_by_name_without_text_prompts(tmp_path):
     assert set(hits) == {"faceA", "faceB"}
     # A name it has no geometric meaning for finds nothing, rather than a wrong surface.
     assert c.post(f"/api/images/{iid}/propose", json={"concept": "poster"}).json() == []
+
+
+def test_depth16_round_trip_and_relief_follows_the_light():
+    """The browser decodes depth from depth16.png; relief marks bright folds as raised."""
+    from surfacetype.pipeline import depth_png, relief_map
+    rng = np.random.default_rng(1)
+    depth = (0.7 + 0.3 * rng.random((40, 50))).astype(np.float32)
+    valid = np.ones_like(depth, bool)
+    valid[0, 0] = False
+    img, lo, hi = depth_png(depth, valid)
+    q = (img[..., 0].astype(np.float64) * 256 + img[..., 1]) / 65535
+    back = lo + q * (hi - lo)
+    assert np.abs(back - depth)[valid].max() < (hi - lo) / 30000
+    assert img[0, 0, 2] == 0 and img[1, 1, 2] == 255
+    # A sine of light and shade: the bright crests come out raised (above 128), the dark troughs low.
+    x = np.linspace(0, 6 * np.pi, 300)
+    shading = np.tile(0.5 + 0.4 * np.sin(x), (200, 1)).astype(np.float32)
+    r = relief_map(shading, np.ones_like(shading, bool))
+    crest, trough = int(np.argmax(np.sin(x[50:250]))) + 50, int(np.argmin(np.sin(x[50:250]))) + 50
+    assert r[100, crest] > 150 and r[100, trough] < 106

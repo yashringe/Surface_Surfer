@@ -96,3 +96,67 @@ export function uvAt(f: UvField, imgW: number, imgH: number, x: number, y: numbe
     (at(y0 + 1, x0, k) * (1 - fx) + at(y0 + 1, x0 + 1, k) * fx) * fy;
   return [lerp(0), lerp(1)];
 }
+
+// Fold strength. The measured coordinates follow every fold the depth model found; a heavily
+// blurred copy is the same sheet with the folds ironed out. Mixing the two scales the folds:
+// 0 = as if smooth, 1 = as measured, 2 = folds exaggerated.
+const folded = new WeakMap<UvField, { smooth: Float32Array; fold: number; field: UvField }>();
+
+function boxBlur(src: Float32Array, w: number, h: number, r: number): Float32Array {
+  const tmp = new Float32Array(src.length);
+  const out = new Float32Array(src.length);
+  const n = 2 * r + 1;
+  for (let k = 0; k < 2; k++) {
+    for (let y = 0; y < h; y++) {
+      let s = 0;
+      for (let i = -r; i <= r; i++) s += src[(y * w + Math.min(w - 1, Math.max(0, i))) * 2 + k];
+      for (let x = 0; x < w; x++) {
+        tmp[(y * w + x) * 2 + k] = s / n;
+        s += src[(y * w + Math.min(w - 1, x + r + 1)) * 2 + k] - src[(y * w + Math.max(0, x - r)) * 2 + k];
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      for (let i = -r; i <= r; i++) s += tmp[(Math.min(h - 1, Math.max(0, i)) * w + x) * 2 + k];
+      for (let y = 0; y < h; y++) {
+        out[(y * w + x) * 2 + k] = s / n;
+        s += tmp[(Math.min(h - 1, y + r + 1) * w + x) * 2 + k] - tmp[(Math.max(0, y - r) * w + x) * 2 + k];
+      }
+    }
+  }
+  return out;
+}
+
+/** The surface coordinates with their folds scaled by `fold` (1 = as measured). */
+export function foldUv(f: UvField, fold: number): UvField {
+  if (Math.abs(fold - 1) < 1e-3) return f;
+  let c = folded.get(f);
+  if (!c) {
+    const r = Math.max(2, Math.round(Math.max(f.width, f.height) / 14));
+    let s = f.data;
+    for (let i = 0; i < 3; i++) s = boxBlur(s, f.width, f.height, r); // three boxes ≈ a Gaussian
+    c = { smooth: s, fold: NaN, field: f };
+    folded.set(f, c);
+  }
+  if (c.fold !== fold) {
+    const d = new Float32Array(f.data.length);
+    for (let i = 0; i < d.length; i++) d[i] = c.smooth[i] + fold * (f.data[i] - c.smooth[i]);
+    c.fold = fold;
+    c.field = { width: f.width, height: f.height, data: d };
+  }
+  return c.field;
+}
+
+/** A jump between neighbouring grid cells bigger than this is the edge of a fold hiding the
+ * cloth behind it: there the compositor must not blend the two sides into a smear. */
+export function uvJump(f: UvField): number {
+  const steps: number[] = [];
+  const { width: w, height: h, data } = f;
+  const stride = Math.max(1, Math.floor((w * h) / 20000));
+  for (let i = 0; i < w * h - w - 1; i += stride) {
+    steps.push(Math.hypot(data[(i + 1) * 2] - data[i * 2], data[(i + 1) * 2 + 1] - data[i * 2 + 1]));
+    steps.push(Math.hypot(data[(i + w) * 2] - data[i * 2], data[(i + w) * 2 + 1] - data[i * 2 + 1]));
+  }
+  steps.sort((a, b) => a - b);
+  return 6 * (steps[Math.floor(steps.length / 2)] || 1);
+}

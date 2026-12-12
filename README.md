@@ -20,6 +20,18 @@ Architecture and plan: see the "SurfaceType: architecture and MVP plan" doc.
   the surface's own coordinates and rendered live (WebGL), lit by the surface's light, with
   its texture showing through, and only where the surface is visible. Drag the text to move
   it; on flat surfaces, drag a white corner to fix the outline.
+- Draped cloth, skin and other soft surfaces: a surface whose normals fan out (folds) counts
+  as curved even when it lies roughly in one plane. The photo's light and shade give a fold
+  relief map on top of the depth model, which rounds fine folds off. Rows of writing bend over
+  diagonal folds (the coordinates are measured in a frame laid on each bit of surface), and
+  writing stops cleanly where a fold hides the cloth behind it instead of smearing. Ink keeps
+  the fabric's light and shade. "follow folds" scales the folds: middle as measured, left
+  ironed flat, right deeper.
+- Paint with light: add up to 8 lights, each floating in front of the point you click. They
+  light the scene through its normals (bumped by the fold relief), with a glossy highlight,
+  and cast shadows by ray marching through the depth map.
+- Write on as many surfaces as you like ("Done, write on another surface"); Undo and Redo
+  (Ctrl+Z, Ctrl+Y) step through every stroke, text change, light and finished surface.
 - "Export PNG" saves the full-resolution result.
 - Debug overlays: depth, normals, geometry confidence, albedo, shading, line segments
   coloured by vanishing point.

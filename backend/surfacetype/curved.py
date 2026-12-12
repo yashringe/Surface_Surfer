@@ -49,7 +49,8 @@ def _masked_blur(P: np.ndarray, m: np.ndarray, sigma: float) -> np.ndarray:
 
 
 def curved_anchor(points: np.ndarray, region: np.ndarray, seed: tuple[float, float] | None = None,
-                  max_side: int = 320, smooth_px: float = 1.0) -> CurvedAnchor | None:
+                  max_side: int = 320, smooth_px: float = 1.0,
+                  occlusion_ratio: float = 4.0) -> CurvedAnchor | None:
     """Solve surface coordinates over `region` (bool, same resolution as `points`).
 
     `seed` (in `points` pixels) gets coordinates near the middle of the result; it only fixes
@@ -86,12 +87,25 @@ def curved_anchor(points: np.ndarray, region: np.ndarray, seed: tuple[float, flo
 
     tx, ty = diff(1), diff(0)
     nx = np.linalg.norm(tx, axis=-1)
-    good = m & (nx > 1e-9)
-    u_hat = tx / np.maximum(nx, 1e-9)[..., None]
-    ty_perp = ty - np.sum(ty * u_hat, -1, keepdims=True) * u_hat
-    v_hat = ty_perp / np.maximum(np.linalg.norm(ty_perp, axis=-1), 1e-9)[..., None]
-    gu = np.stack([nx, np.sum(ty * u_hat, -1)], -1)  # du/dx, du/dy
-    gv = np.stack([np.zeros_like(nx), np.sum(ty * v_hat, -1)], -1)  # dv/dx, dv/dy
+    ny = np.linalg.norm(ty, axis=-1)
+    good = m & (nx > 1e-9) & (ny > 1e-9)
+    # A frame in every tangent plane: e1 is one fixed direction in space (the surface's average
+    # "across"), laid into the local tangent plane; e2 is perpendicular to it within the plane.
+    # Measuring both pixel steps in that frame lets a diagonal fold bend the rows of writing as
+    # well as stretch them: dv/dx is not forced to zero.
+    n = np.cross(tx, ty)
+    n /= np.maximum(np.linalg.norm(n, axis=-1), 1e-12)[..., None]
+    R = (tx / np.maximum(nx, 1e-12)[..., None])[good].mean(0)
+    R /= max(float(np.linalg.norm(R)), 1e-12)
+    e1 = R[None, None, :] - np.sum(n * R, -1, keepdims=True) * n
+    l1 = np.linalg.norm(e1, axis=-1)
+    good &= l1 > 0.2  # a tangent plane almost perpendicular to "across" has no stable frame
+    e1 /= np.maximum(l1, 1e-12)[..., None]
+    e2 = np.cross(n, e1)
+    if np.median(np.sum(ty * e2, -1)[good]) < 0:
+        e2 = -e2
+    gu = np.stack([np.sum(tx * e1, -1), np.sum(ty * e1, -1)], -1)  # du/dx, du/dy
+    gv = np.stack([np.sum(tx * e2, -1), np.sum(ty * e2, -1)], -1)  # dv/dx, dv/dy
     gu[~good] = 0
     gv[~good] = 0
 
@@ -135,6 +149,28 @@ def curved_anchor(points: np.ndarray, region: np.ndarray, seed: tuple[float, flo
     uv = np.zeros((h, w, 2), np.float32)
     uv[m, 0] = u
     uv[m, 1] = v
+    # Where a fold turns away and hides the cloth behind it, the depth model gives a soft ramp
+    # rather than a cliff, so the hidden stretch of surface is squeezed into a few pixels and any
+    # writing there smears. Cut the ramp instead: each of its pixels continues the coordinates of
+    # the nearest pixel off the ramp (its value plus its local stretch times the offset), so the
+    # writing ends cleanly at the fold's edge and carries on, further along, behind it: the way a
+    # print disappears behind a real fold.
+    step = np.hypot(np.linalg.norm(tx, axis=-1), np.linalg.norm(ty, axis=-1))
+    typical = float(np.median(step[good])) if good.any() else 0.0
+    ramp = m & (step > occlusion_ratio * typical)
+    if ramp.any() and typical > 0:
+        ramp = cv2.dilate(ramp.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        ramp &= m
+        if (m & ~ramp).any():
+            _, (ry, rx) = distance_transform_edt(ramp | ~m, return_indices=True)
+            # distance_transform_edt measures to the nearest zero, i.e. to a pixel off the ramp
+            qy, qx = ry[ramp], rx[ramp]
+            du_dy, du_dx = np.gradient(uv[..., 0])
+            dv_dy, dv_dx = np.gradient(uv[..., 1])
+            py, px = np.nonzero(ramp)
+            oy, ox = (py - qy)[:, None], (px - qx)[:, None]
+            J = np.stack([np.stack([du_dx, du_dy], -1), np.stack([dv_dx, dv_dy], -1)], -2)[qy, qx]
+            uv[py, px] = uv[qy, qx] + J[..., 0] * ox + J[..., 1] * oy
     u0, u1 = np.percentile(u, [0.5, 99.5])
     v0, v1 = np.percentile(v, [0.5, 99.5])
     uv[m] -= np.array([u0, v0], np.float32)

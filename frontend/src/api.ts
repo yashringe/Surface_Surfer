@@ -25,6 +25,7 @@ export interface Analysis {
     notes: string[];
     depth_range_m: [number, number] | null;
     mean_confidence: number;
+    depth16_range_m?: [number, number];
   };
   intrinsics: { source: string };
   lines: { segments: number; vanishing_points: VanishingPoint[] };

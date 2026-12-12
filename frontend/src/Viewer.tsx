@@ -19,11 +19,13 @@ interface Props {
   children?: ReactNode;
   /** Drawn right over the photo, under the overlays and the selection (the finished writing). */
   base?: ReactNode;
+  /** Added lights, drawn as small suns; the selected one is ringed. */
+  markers?: { x: number; y: number; selected: boolean }[];
 }
 
 /** Shows the photo with stacked overlays and turns clicks into full-resolution pixel
  * coordinates. Left click includes, right click or Shift+click excludes. */
-export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, maskUrl, clicks, onClick, onDrag, onHover, outline, handles, children, base }: Props) {
+export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, maskUrl, clicks, onClick, onDrag, onHover, outline, handles, children, base, markers = [] }: Props) {
   const dragging = useRef(false);
   // Fit the photo inside the stage without distorting it.
   const host = useRef<HTMLDivElement>(null);
@@ -93,6 +95,12 @@ export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, ma
         {outline &&
           handles &&
           outline.map(([x, y], i) => <circle key={i} cx={x} cy={y} r={Math.max(width, height) * 0.009} className="handle" />)}
+        {markers.map((m, i) => (
+          <g key={`m${i}`}>
+            <circle cx={m.x} cy={m.y} r={Math.max(width, height) * 0.012} className={m.selected ? "light-marker on" : "light-marker"} />
+            <circle cx={m.x} cy={m.y} r={Math.max(width, height) * 0.005} className="light-core" />
+          </g>
+        ))}
         {clicks.map((c, i) => (
           <circle
             key={i}

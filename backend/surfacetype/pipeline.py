@@ -18,7 +18,7 @@ from .vision.filters import to_srgb_u8
 from .vision.intrinsic import decompose
 from .vision.lines import detect_segments, find_vanishing_points
 
-ANALYSIS_VERSION = 1
+ANALYSIS_VERSION = 2
 
 
 def _resize_max(rgb: np.ndarray, max_side: int) -> tuple[np.ndarray, float]:
@@ -58,6 +58,39 @@ def _vp_kind(vp_xy_or_dir: np.ndarray, is_finite: bool, center: np.ndarray) -> s
     d = vp_xy_or_dir - center if is_finite else vp_xy_or_dir
     angle = np.degrees(np.arctan2(abs(d[0]), abs(d[1]) + 1e-9))  # 0 = straight up/down
     return "vertical" if angle < 20 else "horizontal"
+
+
+def relief_map(shading: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Fold relief from the light: 0.5 is the surface's average height, brighter is raised.
+
+    Monocular depth rounds off the folds of cloth and the ripples of skin, but the photo shows
+    them as light and shade. The band-passed log shading (fine texture already filtered out of
+    the shading layer, broad light gradients removed here) is the height map the editor uses to
+    make writing follow the folds and to bump the normals when painting with light."""
+    log_s = np.log(np.maximum(shading.astype(np.float32), 1e-4))
+    big = max(3.0, 0.04 * max(shading.shape))
+    # The small blur keeps weave, grain and JPEG blocks out: they would tear the writing's edges.
+    small = max(1.5, 0.003 * max(shading.shape))
+    band = cv2.GaussianBlur(log_s, (0, 0), small) - cv2.GaussianBlur(log_s, (0, 0), big)
+    sd = float(np.std(band[valid])) if valid.any() else float(np.std(band))
+    h = np.clip(0.5 + band / max(4.0 * sd, 1e-6), 0.0, 1.0)
+    h[~valid] = 0.5
+    return (h * 255).round().astype(np.uint8)
+
+
+def depth_png(depth: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Depth as 16 bits in red (high byte) and green (low byte), blue 255 where valid, so the
+    browser can read it as an ordinary 8-bit texture. Returns the image and the depth range."""
+    d = depth[valid]
+    lo, hi = (float(d.min()), float(d.max())) if d.size else (0.0, 1.0)
+    q = np.clip((depth - lo) / max(hi - lo, 1e-6), 0, 1)
+    q = np.where(valid, q, 1.0)
+    v = np.round(q * 65535).astype(np.uint32)
+    out = np.zeros((*depth.shape, 3), np.uint8)
+    out[..., 0] = v >> 8
+    out[..., 1] = v & 255
+    out[..., 2] = np.where(valid, 255, 0)
+    return out, lo, hi
 
 
 def analyze(store: ImageStore, models: ModelRegistry, image_id: str, max_side: int) -> dict[str, Any]:
@@ -102,6 +135,10 @@ def analyze(store: ImageStore, models: ModelRegistry, image_id: str, max_side: i
     store.save_preview(image_id, "albedo", to_srgb_u8(intr.albedo * 0.5))
     store.save_preview(image_id, "shading", to_srgb_u8(intr.shading / max(float(np.percentile(intr.shading, 99)), 1e-3)))
     store.save_preview(image_id, "lines", _lines_preview((h, w), segs, vps))
+    # Maps the browser reads to follow folds and to light the scene: relief, depth, normals.
+    store.save_preview(image_id, "relief", relief_map(intr.shading, geom.valid))
+    dpng, d_lo, d_hi = depth_png(geom.depth, geom.valid)
+    store.save_preview(image_id, "depth16", dpng)
 
     center = np.array([w / 2, h / 2])
     vp_out = []
@@ -136,11 +173,13 @@ def analyze(store: ImageStore, models: ModelRegistry, image_id: str, max_side: i
             "notes": geom.notes,
             "depth_range_m": [float(d_valid.min()), float(d_valid.max())] if d_valid.size else None,
             "mean_confidence": float(geom.confidence.mean()),
+            # depth16.png encodes depth linearly over this range.
+            "depth16_range_m": [d_lo, d_hi],
         },
         "intrinsics": {"source": intr.source},
         "lines": {"segments": int(len(segs)), "vanishing_points": vp_out},
         "segmenter": models.segmenter().name,
-        "layers": ["depth", "normals", "confidence", "albedo", "shading", "lines"],
+        "layers": ["depth", "normals", "confidence", "albedo", "shading", "lines", "relief", "depth16"],
         "timings_ms": {k: round(v, 1) for k, v in timings.items()},
     }
     store.save_analysis(image_id, summary)

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, createAnchor, tintMask, type Anchor, type Analysis, type ClickPoint, type ImageMeta, type MaskResult, type SurfaceShape, type Surfaces } from "./api";
-import { Compositor, type CompositorHandle, type Stroke, type SurfaceEdit, type TextLayer } from "./Compositor";
+import { Compositor, MAX_LIGHTS, WRAP_SHIFT, type CompositorHandle, type SceneLight, type SceneMaps, type Stroke, type SurfaceEdit, type TextLayer } from "./Compositor";
 import { apply3, invert3, rectToQuad } from "./geometry";
-import { decodeLabels, decodeUv, drawSurfaces, labelAt, uvAt, type LabelMap, type UvField } from "./surfaces";
+import { decodeLabels, decodeUv, drawSurfaces, foldUv, labelAt, uvAt, type LabelMap, type UvField } from "./surfaces";
 import { Viewer } from "./Viewer";
 
 const FONT_FAMILY = '"Segoe UI", "Helvetica Neue", Arial, sans-serif';
@@ -28,9 +28,78 @@ interface ActiveEdit extends SurfaceEdit {
 interface Doc {
   done: SurfaceEdit[];
   active: ActiveEdit | null;
+  lights: SceneLight[];
 }
 
-const EMPTY_DOC: Doc = { done: [], active: null };
+const EMPTY_DOC: Doc = { done: [], active: null, lights: [] };
+
+/** The scene maps for one photo, plus a CPU copy of the depth to place lights in 3D. */
+type Scene = SceneMaps & {
+  depthAt: (x: number, y: number) => number | null;
+  reliefAt: (x: number, y: number) => number; // 0..1, 0.5 = average height
+};
+
+async function loadScene(id: string, a: Analysis): Promise<Scene | null> {
+  if (!a.geometry.metric || !a.geometry.depth16_range_m || !a.layers.includes("depth16")) return null;
+  const [relief, normals, depth, shading] = await Promise.all(
+    ["relief", "normals", "depth16", "shading"].map((n) => loadImage(api.layerUrl(id, n))),
+  );
+  const c = document.createElement("canvas");
+  c.width = depth.naturalWidth;
+  c.height = depth.naturalHeight;
+  const g = c.getContext("2d", { willReadFrequently: true })!;
+  g.drawImage(depth, 0, 0);
+  const px = g.getImageData(0, 0, c.width, c.height).data;
+  // The relief, smoothed a little: it moves the writing over the folds, and its finest grain
+  // (the weave, noise) would otherwise tear the letters apart.
+  g.drawImage(relief, 0, 0, c.width, c.height);
+  const relImg = g.getImageData(0, 0, c.width, c.height);
+  smoothRed(relImg, Math.max(1, Math.round(0.002 * Math.max(c.width, c.height))));
+  const rel = relImg.data;
+  const smooth = document.createElement("canvas");
+  smooth.width = c.width;
+  smooth.height = c.height;
+  smooth.getContext("2d")!.putImageData(relImg, 0, 0);
+  const [lo, hi] = a.geometry.depth16_range_m;
+  const W = a.image.width, H = a.image.height;
+  const at = (x: number, y: number) =>
+    Math.min(c.height - 1, Math.max(0, Math.floor((y / H) * c.height))) * c.width + Math.min(c.width - 1, Math.max(0, Math.floor((x / W) * c.width)));
+  const depthAt = (x: number, y: number) => {
+    const i = at(x, y);
+    if (px[4 * i + 2] < 128) return null;
+    return lo + ((px[4 * i] * 256 + px[4 * i + 1]) / 65535) * (hi - lo);
+  };
+  const reliefAt = (x: number, y: number) => rel[4 * at(x, y)] / 255;
+  return { relief: smooth, normals, depth, shading, K: a.camera.intrinsics, depthRange: [lo, hi], depthAt, reliefAt };
+}
+
+/** Three box blurs (about a Gaussian) of the red channel, copied to green and blue. */
+function smoothRed(img: ImageData, r: number) {
+  const { width: w, height: h, data } = img;
+  let a = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) a[i] = data[4 * i];
+  const b = new Float32Array(w * h);
+  const n = 2 * r + 1;
+  for (let pass = 0; pass < 3; pass++) {
+    for (let y = 0; y < h; y++) {
+      let s = 0;
+      for (let i = -r; i <= r; i++) s += a[y * w + Math.min(w - 1, Math.max(0, i))];
+      for (let x = 0; x < w; x++) {
+        b[y * w + x] = s / n;
+        s += a[y * w + Math.min(w - 1, x + r + 1)] - a[y * w + Math.max(0, x - r)];
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      for (let i = -r; i <= r; i++) s += b[Math.min(h - 1, Math.max(0, i)) * w + x];
+      for (let y = 0; y < h; y++) {
+        a[y * w + x] = s / n;
+        s += b[Math.min(h - 1, y + r + 1) * w + x] - b[Math.max(0, y - r) * w + x];
+      }
+    }
+  }
+  for (let i = 0; i < w * h; i++) data[4 * i] = data[4 * i + 1] = data[4 * i + 2] = a[i];
+}
 let nextEditId = 1;
 
 /** Whether a surface has anything on it worth keeping. */
@@ -60,11 +129,14 @@ export function App() {
   const [tool, setTool] = useState<"text" | "draw">("text");
   const [brush, setBrush] = useState({ colour: "#f5f5f2", width: 0.02, opacity: 0.95 }); // width: share of surface height
   const compositor = useRef<CompositorHandle>(null);
+  const [scene, setScene] = useState<Scene | null>(null);
+  const [placing, setPlacing] = useState(false); // next click on the photo adds a light
+  const [lightSel, setLightSel] = useState(0); // id of the light whose sliders show
   const active = doc.active;
   const anchor: Anchor | null = active?.anchor ?? null;
   const layer: TextLayer | null = active?.layers[0] ?? null;
   const strokes: Stroke[] = active?.strokes ?? [];
-  const uvField: UvField | null = active?.uv ?? null;
+  const uvField: UvField | null = active?.uv ? foldUv(active.uv, 2 * active.wrap) : null;
   const edits = useMemo(() => (doc.active ? [...doc.done, doc.active] : doc.done), [doc]);
 
   /** Change the document. With `step`, the change can be undone: the state before it is saved,
@@ -116,12 +188,47 @@ export function App() {
     docRef.current = EMPTY_DOC;
     setDoc(EMPTY_DOC);
   };
+  // Lights: a click on the photo places one, floating in front of the surface there.
+  const lightPos = (x: number, y: number, lift: number): [number, number, number] | null => {
+    const d = scene?.depthAt(x, y);
+    if (!scene || d == null) return null;
+    const K = scene.K;
+    const P = [((x - K[0][2]) / K[0][0]) * d, ((y - K[1][2]) / K[1][1]) * d, d];
+    return [P[0] * (1 - lift), P[1] * (1 - lift), P[2] * (1 - lift)];
+  };
+  const addLightAt = (p: ClickPoint) => {
+    setPlacing(false);
+    const lift = 0.25;
+    const pos = lightPos(p.x, p.y, lift);
+    if (!pos) {
+      setError("There is no depth there to light. Pick a point on a surface.");
+      return;
+    }
+    const d = pos[2] / (1 - lift);
+    const id = nextEditId++;
+    change((doc) => ({
+      ...doc,
+      lights: [...doc.lights, { id, x: p.x, y: p.y, pos, lift, colour: "#ffe2b0", intensity: 1.2, reach: 0.3 * d, shine: 0.1 }],
+    }), "!light");
+    setLightSel(id);
+  };
+  const changeLight = (id: number, f: (l: SceneLight) => SceneLight, step: string) =>
+    change((doc) => ({
+      ...doc,
+      lights: doc.lights.map((l) => {
+        if (l.id !== id) return l;
+        const n = f(l);
+        return { ...n, pos: lightPos(n.x, n.y, n.lift) ?? n.pos };
+      }),
+    }), step);
+  const selLight = doc.lights.find((l) => l.id === lightSel) ?? doc.lights.at(-1) ?? null;
+
   /** Finish the surface being written on: its writing stays, and you pick the next surface. */
   const finishSurface = () =>
     change((d) => {
       if (!d.active) return d;
       const { selection: _s, ...kept } = d.active;
-      return { done: hasInk(kept) ? [...d.done, kept] : d.done, active: null };
+      return { ...d, done: hasInk(kept) ? [...d.done, kept] : d.done, active: null };
     }, "!finish");
   // Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes (the text box keeps its own undo while typing).
   const undoRef = useRef({ undo, redo });
@@ -187,7 +294,10 @@ export function App() {
       change(
         (d) => ({
           ...d,
-          active: { id: nextEditId++, mask: m, anchor: a, layers: [text], strokes: [], uv: a.uv_grid ? decodeUv(a.uv_grid) : null, selection: mask },
+          active: {
+            id: nextEditId++, mask: m, anchor: a, layers: [text], strokes: [], uv: a.uv_grid ? decodeUv(a.uv_grid) : null, selection: mask,
+            wrap: a.kind === "curved" ? 0.5 : 0, // curved surfaces follow their folds from the start
+          },
         }),
         "!start",
       );
@@ -200,8 +310,13 @@ export function App() {
 
   // Dragging in write mode: near a corner it reshapes the surface, elsewhere it moves the text.
   const dragTarget = useRef<"text" | "draw" | number>("text");
-  const toSurface = (x: number, y: number): [number, number] =>
-    uvField && image ? uvAt(uvField, image.width, image.height, x, y) : apply3(invert3(anchor!.homography), x, y);
+  // Where the pointer is on the surface, in the same coordinates the compositor uses: folds
+  // scaled, and read from a point shifted by the relief, so ink lands right under the pointer.
+  const toSurface = (x0: number, y0: number): [number, number] => {
+    const shift = scene && image && active?.uv ? active.wrap * WRAP_SHIFT * Math.max(image.width, image.height) * (scene.reliefAt(x0, y0) - 0.5) : 0;
+    const x = x0, y = y0 + shift;
+    return uvField && image ? uvAt(uvField, image.width, image.height, x, y) : apply3(invert3(anchor!.homography), x, y);
+  };
   const onWriteDrag = async (x: number, y: number, phase: "down" | "move" | "up") => {
     if (!anchor || !image) return;
     if (phase === "down") {
@@ -283,6 +398,8 @@ export function App() {
     setOverlay("none");
     resetDoc();
     setPhotoEl(null);
+    setScene(null);
+    setPlacing(false);
     setSurfaces(null);
     setLabels(null);
     setChosen([]);
@@ -292,7 +409,9 @@ export function App() {
       setImage(meta);
       loadImage(api.imageUrl(meta.id)).then(setPhotoEl, () => undefined);
       setPhase("analysing");
-      setAnalysis(await api.analyze(meta.id));
+      const an = await api.analyze(meta.id);
+      setAnalysis(an);
+      loadScene(meta.id, an).then(setScene, () => setScene(null));
       setPhase("finding");
       const sf = await api.surfaces(meta.id);
       setSurfaces(sf);
@@ -426,20 +545,27 @@ export function App() {
               maskUrl={anchor ? null : maskUrl}
               clicks={anchor ? [] : clicks}
               onClick={
-                phase === "ready" && !anchor
+                placing
+                  ? addLightAt
+                  : phase === "ready" && !anchor
                   ? (p) =>
                       useSurfaces
                         ? onSurfaceClick(shiftDown.current ? { ...p, label: 1 } : p, shiftDown.current)
                         : runSegment([...clicks, p])
                   : undefined
               }
-              onDrag={anchor ? onWriteDrag : undefined}
+              onDrag={anchor && !placing ? onWriteDrag : undefined}
+              markers={doc.lights.map((l) => ({ x: l.x, y: l.y, selected: l.id === selLight?.id }))}
               onHover={
                 useSurfaces && !anchor && image
                   ? (p) => setHover(p ? labelAt(labels!, image.width, image.height, p.x, p.y) : 0)
                   : undefined
               }
-              base={photoEl && edits.length > 0 ? <Compositor ref={compositor} photo={photoEl} edits={edits} /> : null}
+              base={
+                photoEl && (edits.length > 0 || doc.lights.length > 0) ? (
+                  <Compositor ref={compositor} photo={photoEl} edits={edits} scene={scene} lights={doc.lights} />
+                ) : null
+              }
               outline={anchor?.kind === "plane" ? anchor.quad : null}
               handles={anchor?.kind === "plane"}
             >
@@ -460,7 +586,7 @@ export function App() {
             {error && <p className="error">{error}</p>}
           </Panel>
 
-          {image && (edits.length > 0 || past.current.length > 0 || future.current.length > 0) && (
+          {image && (edits.length > 0 || doc.lights.length > 0 || past.current.length > 0 || future.current.length > 0) && (
             <Panel title="Your edits">
               <p className="stat">
                 {doc.done.length === 0
@@ -470,7 +596,7 @@ export function App() {
               <div className="row">
                 <button onClick={undo} disabled={past.current.length === 0} title="Undo the last step (Ctrl+Z)">Undo</button>
                 <button onClick={redo} disabled={future.current.length === 0} title="Redo (Ctrl+Y)">Redo</button>
-                <button className="primary" onClick={exportPng} disabled={edits.length === 0}>Export PNG</button>
+                <button className="primary" onClick={exportPng} disabled={edits.length === 0 && doc.lights.length === 0}>Export PNG</button>
               </div>
             </Panel>
           )}
@@ -578,6 +704,12 @@ export function App() {
                       onChange={(e) => setLayer((l) => ({ ...l, capHeight: +e.target.value * anchor.size[1] }), "size")}
                     />
                   </label>
+                  {active?.uv && (
+                    <label className="slider" title="How deep the folds and contours are for the writing: middle = as measured, left = ironed flat, right = deeper">
+                      follow folds
+                      <input type="range" min={0} max={1} step={0.02} value={active!.wrap} onChange={(e) => changeActive((a) => ({ ...a, wrap: +e.target.value }), "wrap")} />
+                    </label>
+                  )}
                   <label className="slider">
                     paint
                     <input type="color" value={layer.colour} onChange={(e) => setLayer((l) => ({ ...l, colour: e.target.value }), "colour")} />
@@ -596,6 +728,46 @@ export function App() {
                       <li key={n}>{n}</li>
                     ))}
                   </ul>
+                </Panel>
+              )}
+
+              {scene && (
+                <Panel title="Paint with light">
+                  <p className="hint">
+                    Add a light, then click where it should shine. It lights the scene from in front of that point, following every
+                    fold and contour, and things in its way cast shadows (traced through the depth map).
+                  </p>
+                  <div className="row wrap">
+                    <button className={placing ? "on" : ""} onClick={() => setPlacing((v) => !v)} disabled={doc.lights.length >= MAX_LIGHTS}>
+                      {placing ? "Click the photo…" : "Add light"}
+                    </button>
+                    {doc.lights.map((l, i) => (
+                      <button key={l.id} className={l.id === selLight?.id ? "on" : ""} onClick={() => setLightSel(l.id)}>
+                        Light {i + 1}
+                      </button>
+                    ))}
+                  </div>
+                  {selLight && (
+                    <>
+                      <label className="slider">
+                        colour
+                        <input type="color" value={selLight.colour} onChange={(e) => changeLight(selLight.id, (l) => ({ ...l, colour: e.target.value }), "light colour")} />
+                        brightness
+                        <input type="range" min={0} max={8} step={0.1} value={selLight.intensity} onChange={(e) => changeLight(selLight.id, (l) => ({ ...l, intensity: +e.target.value }), "light brightness")} />
+                      </label>
+                      <label className="slider">
+                        height
+                        <input type="range" min={0.03} max={0.7} step={0.01} value={selLight.lift} onChange={(e) => changeLight(selLight.id, (l) => ({ ...l, lift: +e.target.value }), "light height")} />
+                        reach
+                        <input type="range" min={0.02} max={3} step={0.01} value={selLight.reach} onChange={(e) => changeLight(selLight.id, (l) => ({ ...l, reach: +e.target.value }), "light reach")} />
+                      </label>
+                      <label className="slider">
+                        shine
+                        <input type="range" min={0} max={1} step={0.02} value={selLight.shine} onChange={(e) => changeLight(selLight.id, (l) => ({ ...l, shine: +e.target.value }), "light shine")} />
+                        <button onClick={() => change((d) => ({ ...d, lights: d.lights.filter((l) => l.id !== selLight.id) }), "!remove light")}>Remove</button>
+                      </label>
+                    </>
+                  )}
                 </Panel>
               )}
 
