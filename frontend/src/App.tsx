@@ -282,10 +282,10 @@ export function App() {
       const a = await createAnchor(image.id, mask.mask_png, undefined, seed, effective);
       const [p, m] = await Promise.all([photoEl ?? loadImage(api.imageUrl(image.id)), loadImage(`data:image/png;base64,${a.visible_png}`)]);
       setPhotoEl(p);
-      // A new surface starts with the style (and text) last used, centred and sized to fit it.
+      // A new surface starts empty, in the style last used, centred and sized to fit it.
       const prev = docRef.current.done.at(-1)?.layers[0];
       const text: TextLayer = {
-        text: prev?.text ?? "SAM",
+        text: "", // start empty: the box is focused and waiting for your own words
         center: [a.size[0] / 2, a.size[1] / 2],
         capHeight: Math.min(0.3 * a.size[1], 0.12 * a.size[0]),
         colour: prev?.colour ?? "#f5f5f2",
