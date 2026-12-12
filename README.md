@@ -26,7 +26,9 @@ Architecture and plan: see the "SurfaceType: architecture and MVP plan" doc.
   diagonal folds (the coordinates are measured in a frame laid on each bit of surface), and
   writing stops cleanly where a fold hides the cloth behind it instead of smearing. Ink keeps
   the fabric's light and shade. "follow folds" scales the folds: middle as measured, left
-  ironed flat, right deeper.
+  ironed flat, right deeper. Scribbles drape too ("drape over folds", on by default): a line
+  is drawn on the cloth laid flat and the folds bend it; switch it off to ink exactly under
+  the pointer.
 - Paint with light: add up to 8 lights, each floating in front of the point you click. They
   light the scene through its normals (bumped by the fold relief), with a glossy highlight,
   and cast shadows by ray marching through the depth map.

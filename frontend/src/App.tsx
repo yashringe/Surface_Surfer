@@ -127,7 +127,9 @@ export function App() {
   const [, setHistoryTick] = useState(0); // re-render when the Undo and Redo buttons change state
   const [photoEl, setPhotoEl] = useState<HTMLImageElement | null>(null);
   const [tool, setTool] = useState<"text" | "draw">("text");
-  const [brush, setBrush] = useState({ colour: "#f5f5f2", width: 0.02, opacity: 0.95 }); // width: share of surface height
+  // width: share of surface height. drape: on a curved surface, draw as if on the cloth laid flat
+  // and let the folds carry the line, the way the text rides over them.
+  const [brush, setBrush] = useState({ colour: "#f5f5f2", width: 0.02, opacity: 0.95, drape: true });
   const compositor = useRef<CompositorHandle>(null);
   const [scene, setScene] = useState<Scene | null>(null);
   const [placing, setPlacing] = useState(false); // next click on the photo adds a light
@@ -317,6 +319,10 @@ export function App() {
     const x = x0, y = y0 + shift;
     return uvField && image ? uvAt(uvField, image.width, image.height, x, y) : apply3(invert3(anchor!.homography), x, y);
   };
+  // Where the pointer is on the cloth with its folds ironed out. A line drawn there is then
+  // draped: the folds bend it, hide it behind ridges and shade it, exactly as they do the text.
+  const toFlatSurface = (x: number, y: number): [number, number] =>
+    active?.uv && image ? uvAt(foldUv(active.uv, 0), image.width, image.height, x, y) : toSurface(x, y);
   const onWriteDrag = async (x: number, y: number, phase: "down" | "move" | "up") => {
     if (!anchor || !image) return;
     if (phase === "down") {
@@ -331,7 +337,7 @@ export function App() {
       return;
     }
     if (target === "draw") {
-      const p = toSurface(x, y);
+      const p = brush.drape ? toFlatSurface(x, y) : toSurface(x, y);
       if (phase === "down") {
         setStrokes((ss) => [...ss, { points: [p], colour: brush.colour, opacity: brush.opacity, width: brush.width * anchor.size[1] }], "!stroke");
       } else if (phase === "move") {
@@ -681,6 +687,12 @@ export function App() {
                         width
                         <input type="range" min={0.003} max={0.1} step={0.001} value={brush.width} onChange={(e) => setBrush({ ...brush, width: +e.target.value })} />
                       </label>
+                      {active?.uv && (
+                        <label className="slider" title="On: draw as if on the cloth laid flat, and the folds bend your line like the text. Off: the ink lands exactly under the pointer.">
+                          <input type="checkbox" checked={brush.drape} onChange={(e) => setBrush({ ...brush, drape: e.target.checked })} />
+                          drape over folds
+                        </label>
+                      )}
                       <div className="row">
                         <button onClick={() => setStrokes(() => [], "!clear")} disabled={strokes.length === 0}>Clear drawing</button>
                       </div>
