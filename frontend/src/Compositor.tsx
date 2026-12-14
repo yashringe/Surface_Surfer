@@ -7,6 +7,7 @@ export interface TextLayer {
   text: string;
   center: [number, number]; // surface coordinates (u, v)
   capHeight: number; // surface units
+  rotation?: number; // degrees about the centre, clockwise as seen on the surface; 0 = upright
   colour: string; // #rrggbb
   opacity: number;
   fontFamily: string;
@@ -504,7 +505,12 @@ function drawInk(c: HTMLCanvasElement, anchor: Anchor, layers: TextLayer[], stro
     ctx.fillStyle = l.colour;
     const m = ctx.measureText(l.text);
     const capH = m.actualBoundingBoxAscent;
-    ctx.fillText(l.text, l.center[0] * ppu, l.center[1] * ppu + capH / 2);
+    // Rotated on the surface itself, so a turned word still follows the folds and perspective.
+    ctx.save();
+    ctx.translate(l.center[0] * ppu, l.center[1] * ppu);
+    ctx.rotate(((l.rotation ?? 0) * Math.PI) / 180);
+    ctx.fillText(l.text, 0, capH / 2);
+    ctx.restore();
   }
   ctx.lineCap = "round";
   ctx.lineJoin = "round";

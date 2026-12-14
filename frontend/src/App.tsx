@@ -716,6 +716,19 @@ export function App() {
                       onChange={(e) => setLayer((l) => ({ ...l, capHeight: +e.target.value * anchor.size[1] }), "size")}
                     />
                   </label>
+                  <label className="slider" title="Turn the text: left of the middle anticlockwise, right of it clockwise. Double-click to set it upright again.">
+                    rotate
+                    <input
+                      type="range"
+                      min={-180}
+                      max={180}
+                      step={1}
+                      value={layer.rotation ?? 0}
+                      onChange={(e) => setLayer((l) => ({ ...l, rotation: +e.target.value }), "rotate")}
+                      onDoubleClick={() => setLayer((l) => ({ ...l, rotation: 0 }), "!upright")}
+                    />
+                    <span className="value">{Math.round(layer.rotation ?? 0)}°</span>
+                  </label>
                   {active?.uv && (
                     <label className="slider" title="How deep the folds and contours are for the writing: middle = as measured, left = ironed flat, right = deeper">
                       follow folds
