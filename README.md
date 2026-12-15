@@ -28,7 +28,8 @@ Architecture and plan: see the "SurfaceType: architecture and MVP plan" doc.
   the fabric's light and shade. "follow folds" scales the folds: middle as measured, left
   ironed flat, right deeper. Scribbles drape too ("drape over folds", on by default): a line
   is drawn on the cloth laid flat and the folds bend it; switch it off to ink exactly under
-  the pointer.
+  the pointer. Right-click and drag a drawing to move it (strokes that touch move together);
+  it is drawn afresh where it lands, with that spot's folds, light and texture.
 - Paint with light: add up to 8 lights, each floating in front of the point you click. They
   light the scene through its normals (bumped by the fold relief), with a glossy highlight,
   and cast shadows by ray marching through the depth map.

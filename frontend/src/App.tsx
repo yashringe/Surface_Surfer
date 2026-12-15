@@ -102,6 +102,48 @@ function smoothRed(img: ImageData, r: number) {
 }
 let nextEditId = 1;
 
+/** The stroke whose ink is nearest (u, v), if it is within `reach` of the ink's edge; else -1. */
+function strokeAt(strokes: Stroke[], [u, v]: [number, number], reach: number): number {
+  let best = -1, bestD = Infinity;
+  strokes.forEach((st, i) => {
+    const p = st.points;
+    for (let k = 0; k < p.length; k++) {
+      const [ax, ay] = p[k];
+      const [bx, by] = p[Math.min(k + 1, p.length - 1)];
+      const dx = bx - ax, dy = by - ay;
+      const t = dx || dy ? Math.max(0, Math.min(1, ((u - ax) * dx + (v - ay) * dy) / (dx * dx + dy * dy))) : 0;
+      const d = Math.hypot(u - (ax + t * dx), v - (ay + t * dy)) - st.width / 2;
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+  });
+  return bestD <= reach ? best : -1;
+}
+
+/** The stroke `start` and every stroke whose ink touches it, directly or through others: one
+ * drawing, however many pen strokes it took. */
+function joinedStrokes(strokes: Stroke[], start: number): number[] {
+  const touch = (a: Stroke, b: Stroke) => {
+    const r = (a.width + b.width) / 2;
+    for (const [ax, ay] of a.points) for (const [bx, by] of b.points) if (Math.hypot(ax - bx, ay - by) <= r) return true;
+    return false;
+  };
+  const seen = new Set([start]);
+  const queue = [start];
+  while (queue.length) {
+    const i = queue.pop()!;
+    strokes.forEach((st, j) => {
+      if (!seen.has(j) && touch(strokes[i], st)) {
+        seen.add(j);
+        queue.push(j);
+      }
+    });
+  }
+  return [...seen];
+}
+
 /** Whether a surface has anything on it worth keeping. */
 const hasInk = (e: SurfaceEdit) => e.strokes.length > 0 || e.layers.some((l) => l.text.trim() !== "");
 
@@ -311,7 +353,10 @@ export function App() {
   };
 
   // Dragging in write mode: near a corner it reshapes the surface, elsewhere it moves the text.
-  const dragTarget = useRef<"text" | "draw" | number>("text");
+  const dragTarget = useRef<"text" | "draw" | "move" | "none" | number>("text");
+  // A drawing being moved with the right button: which strokes, where the drag began (on the
+  // cloth laid flat) and the strokes as they were, so every move offsets from the start.
+  const moving = useRef<{ group: number[]; start: [number, number]; orig: Stroke[]; moved: boolean } | null>(null);
   // Where the pointer is on the surface, in the same coordinates the compositor uses: folds
   // scaled, and read from a point shifted by the relief, so ink lands right under the pointer.
   const toSurface = (x0: number, y0: number): [number, number] => {
@@ -323,14 +368,43 @@ export function App() {
   // draped: the folds bend it, hide it behind ridges and shade it, exactly as they do the text.
   const toFlatSurface = (x: number, y: number): [number, number] =>
     active?.uv && image ? uvAt(foldUv(active.uv, 0), image.width, image.height, x, y) : toSurface(x, y);
-  const onWriteDrag = async (x: number, y: number, phase: "down" | "move" | "up") => {
+  const onWriteDrag = async (x: number, y: number, phase: "down" | "move" | "up", button = 0) => {
     if (!anchor || !image) return;
+    if (phase === "down" && button === 2) {
+      // Right button on a drawing: pick it up, with every stroke joined to it.
+      const hit = strokeAt(strokes, toSurface(x, y), 0.012 * anchor.size[1]);
+      if (hit < 0) {
+        dragTarget.current = "none";
+        return;
+      }
+      moving.current = { group: joinedStrokes(strokes, hit), start: toFlatSurface(x, y), orig: strokes, moved: false };
+      dragTarget.current = "move";
+      return;
+    }
     if (phase === "down") {
       const reach = 0.03 * Math.max(image.width, image.height);
       const near = anchor.kind === "plane" ? anchor.quad.findIndex(([qx, qy]) => Math.hypot(qx - x, qy - y) < reach) : -1;
       dragTarget.current = near >= 0 ? near : tool;
     }
     const target = dragTarget.current;
+    if (target === "none") return;
+    if (target === "move") {
+      const m = moving.current;
+      if (!m) return;
+      if (phase === "up") {
+        moving.current = null;
+        return;
+      }
+      // Offset on the cloth laid flat, so the drawing glides over the folds instead of jumping
+      // between them; it is drawn afresh where it lands, with that spot's folds, light and weave.
+      const [u, v] = toFlatSurface(x, y);
+      const du = u - m.start[0], dv = v - m.start[1];
+      const inGroup = new Set(m.group);
+      const step = m.moved ? undefined : "!move drawing";
+      m.moved = true;
+      setStrokes(() => m.orig.map((st, i) => (inGroup.has(i) ? { ...st, points: st.points.map(([a, b]) => [a + du, b + dv] as [number, number]) } : st)), step);
+      return;
+    }
     if (target === "text") {
       const [u, v] = toSurface(x, y);
       setLayer((l) => ({ ...l, center: [u, v] }), phase === "down" ? "!move text" : undefined);
@@ -676,7 +750,7 @@ export function App() {
                   <p className="hint">
                     {tool === "text"
                       ? "Drag on the photo to move the text; it stays on the surface."
-                      : "Draw on the photo with the mouse or a pen; strokes follow the surface."}
+                      : "Draw on the photo with the mouse or a pen; strokes follow the surface. Right-click and drag a drawing to move it."}
                     {anchor.kind === "plane" ? " Drag a white corner to fix the surface outline." : " This surface is curved: writing follows its folds."}
                   </p>
                   {tool === "draw" && (

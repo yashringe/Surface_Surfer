@@ -11,7 +11,7 @@ interface Props {
   clicks: ClickPoint[];
   onClick?: (p: ClickPoint) => void;
   /** Write mode: called on press and while dragging, in image pixels. Replaces onClick. */
-  onDrag?: (x: number, y: number, phase: "down" | "move" | "up") => void;
+  onDrag?: (x: number, y: number, phase: "down" | "move" | "up", button: number) => void; // button: 0 left, 2 right
   /** Pointer position over the photo in image pixels, or null when it leaves. */
   onHover?: (p: { x: number; y: number } | null) => void;
   outline?: [number, number][] | null;
@@ -27,6 +27,7 @@ interface Props {
  * coordinates. Left click includes, right click or Shift+click excludes. */
 export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, maskUrl, clicks, onClick, onDrag, onHover, outline, handles, children, base, markers = [] }: Props) {
   const dragging = useRef(false);
+  const dragButton = useRef(0);
   // Fit the photo inside the stage without distorting it.
   const host = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState({ w: 0, h: 0 });
@@ -57,10 +58,11 @@ export function Viewer({ imageUrl, width, height, overlayUrl, overlayOpacity, ma
     if (!onDrag) return;
     if (phase === "down") {
       dragging.current = true;
+      dragButton.current = e.button;
       e.currentTarget.setPointerCapture(e.pointerId);
     }
     if (!dragging.current) return;
-    onDrag(...xy(e), phase);
+    onDrag(...xy(e), phase, dragButton.current);
     if (phase === "up") dragging.current = false;
   };
 
